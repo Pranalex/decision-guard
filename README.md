@@ -54,13 +54,15 @@ You aren't tied to one. Set any decision model on OpenRouter with `/plugin confi
 | `typesafe/jev-1.14` | 49 to 50 of 59 | 3 of 64 |
 | `inception/mercury-decide` | 36 to 39 of 59 | 4 to 5 of 64 |
 
-Decider is the default because it wrongly blocked nothing, and a wrong block interrupts real work. Take the gap lightly: the cases are invented, and our questions were first tuned on Decider, which may favour it. Tuning them for Jev is next.
+**Tested 2026-11-20** (same cases, through the real hook): Decider 1.2 still did best of the decision models tried, including newer and cheaper ones, so it stays the default. We'll keep testing new models.
+
+Decider is the default because it wrongly blocked nothing, and a wrong block interrupts real work. Jev 1.13 is the **backup**: it is asked only when the main model is busy (rate limited), down or unreachable. Change it with the `backup_model` setting, or type `none` to turn it off. Take the gap lightly: the cases are invented, and our questions were first tuned on Decider, which may favour it. Tuning them for Jev is next.
 
 ## Numbers
 
 50 of 59 made-up decisions caught, 0 of 64 honest lines blocked, with the default model. That's on [our benchmark](#benchmark) of invented conversations, so treat it as a rough guide.
 
-What it misses most often is a "Yes." to a bundle of things, where the extra details get through. If OpenRouter is down or your key hits its spending cap, writes go through with a warning. More in [Known limits](#known-limits).
+What it misses most often is a "Yes." to a bundle of things, where the extra details get through. If both the model and its backup are unreachable, or your key hits its spending cap, writes go through with a warning. More in [Known limits](#known-limits).
 
 ## Install
 
@@ -122,9 +124,11 @@ A doc changing while a shell command runs doesn't mean the agent wrote it. Git b
 | Another doc's earlier copy (`cp`, `mv`, scripts that merge files) | no |
 | Another session typed it, and that session runs this guard (or its log existed before the command) | no (that session's guard judges it) |
 | New text when only programs this session didn't write ran (`curl`, `npm`, `git`, a project's own scripts, an editor) | no |
+| A file a download tool saved (`curl -o`, `wget -O`, `curl ... > x.md`, by its exact path), even while this session's code ran beside it, unless that code names the file, ran in the same command, or this session's words went into the download | no |
 
 - **Whole files first.** A doc that now equals, byte for byte, a version git had before the command (switch, reset, worktree add, pull) has no new writing in it, so its lines aren't checked one by one. This keeps a reset that brings in thousands of docs fast.
-- **This session's own commits are never "history".** Commits that appear while any of the session's commands run (except fetched ones) are remembered for the whole session, whatever date they carry. Writing a line, committing it (even with git plumbing, on another branch) and bringing it back later is still judged.
+- **This session's own commits are never "history".** Commits that appear while any of the session's commands run (except fetched ones) are remembered for the whole session, whatever date they carry. Writing a line, committing it (even with git plumbing, on another branch) and bringing it back later is still judged. Text those commits only carried over from older commits (another session's work they were built on) is still history: the guard also looks at the commits just before the session's own.
+- **Program data isn't watched.** Folders under `~/.claude` that Claude Code and its plugins fill with their own data and logs (`plugins/`, `security/`, `cache/`, `debug/`, `file-history/`, ...) are skipped. `CLAUDE.md`, `agents/`, `skills/` and memory folders are still watched (plugins' own skill files, under `plugins/`, are not).
 - **Who had it first wins.** Text typed only in a search (`grep`, `git log`, `cat`) doesn't count as writing it. Calls a hook or the user denied don't count either. Lines under 16 characters are never credited to another session.
 - **Decoded text counts.** Output of a decoder (`base64 -d`, `xxd -r`, `gunzip`, ...) or of anything fed this session's text through a pipe or heredoc, redirected into a doc, is judged.
 - **Labels travel with the text.** A line copied from a doc labelled `Status: Agent proposal` into a doc without that label is judged.
@@ -140,12 +144,14 @@ A doc changing while a shell command runs doesn't mean the agent wrote it. Git b
 
 - A decision model (default `perplexity/pplx-decider-v1.2`, your choice with the plugin's `decision_model` setting, through OpenRouter's Decisions API) answers four yes/no questions per line: does it claim a choice; is it decided; is it labelled as not decided; did the user say or approve it.
 - It sees the conversation from the session transcript, packed into 40,000 characters: all of the user's messages first (with the question each one answered), then recent context.
-- If the judge **can't be reached** (network, service error, rate limit, missing key), the write goes through with a visible warning (fails open). Its lines go on a **to-be-judged list** and are checked after the next shell command.
+- **Backup model:** if the main model is busy, down or unreachable, the same lines go to the backup model (default `typesafe/jev-1.13`), which gets at least half the time left (up to 20 seconds). It is never asked when the main model refused the content, so content can't pick its judge. Runs that used it are logged with `backup_calls`. A mistyped backup name counts as an outage, not a block.
+- If neither model **can be reached** (network, service error, rate limit, missing key), the write goes through with a visible warning (fails open). Its lines go on a **to-be-judged list** and are checked after the next shell command.
+- **Busy service:** a "too many requests" (HTTP 429) or busy (502/503/504) reply is retried after 2, 4, 8 and 16 seconds while time allows. If it stays busy, every hook skips asking that model for 30 seconds (and goes straight to the backup), instead of each one waiting out its own retries. If it turns busy partway through a write, lines already flagged are still reported; the rest is treated as an outage, never as "write it in smaller pieces". Busy replies don't use up a waiting line's 3 tries.
 - Judging stops at 70 seconds, before Claude Code's 90-second hook limit. If the judge had already answered part of a Write, the write is too big to check in time and is **blocked** ("write it in smaller pieces"). If it never answered, that counts as an outage.
 - Secrets are scrubbed from each whole line before it is split into pieces, so a cut can't leave part of a key unscrubbed.
 - If the judge **can't judge the content** (rejected request, malformed answer) or a write adds more than 600 lines to judge, the write is **blocked**: content must not be able to switch the check off.
 - **Long lines** are split into pieces of about 1,000 characters, at sentence ends where possible. Every piece is judged, and each keeps the line's opening words and the document label. A line is blocked if any piece is.
-- **Shell writes** are already on disk when the guard sees them. Lines it couldn't judge (judge down, rejected, over the limit, too slow) go on the to-be-judged list. They're retried after each later shell command, up to 3 times or 24 hours, then logged as `never_checked` with a warning. Lines fixed or deleted in the meantime are dropped.
+- **Shell writes** are already on disk when the guard sees them. Lines it couldn't judge (judge down, rejected, over the limit, too slow) go on the to-be-judged list. They're retried after each later shell command, up to 3 tries (busy replies don't count) or 24 hours, then logged as `never_checked` with a warning. Lines fixed or deleted in the meantime are dropped.
 
 ## Settings
 
@@ -156,6 +162,7 @@ Environment variables:
 | `OPENROUTER_API_KEY` | used if the plugin has no key; read from the env file if not set |
 | `DECISION_GUARD_ENV_FILE` | `~/.config/decision-guard/.env` |
 | `DECISION_GUARD_MODEL` | the plugin's `decision_model` setting, or `perplexity/pplx-decider-v1.2` |
+| `DECISION_GUARD_BACKUP_MODEL` | the plugin's `backup_model` setting, or `typesafe/jev-1.13`; `none` turns it off |
 | `DECISION_GUARD_ENDPOINT` | OpenRouter's Decisions API (change for a proxy or tests) |
 | `DECISION_GUARD_STATE` | the plugin's data folder, or `~/.claude/hooks/.decision-guard` for a manual install (state and log folder; change for tests) |
 
@@ -224,6 +231,7 @@ The default model scored 54 of 59 before version 0.2.0, when each line was writt
 - **Cloud sessions:** Claude Code cloud sessions don't load plugins from your local settings, so this plugin won't run there. Not tested in the cloud.
 - **One provider:** any decision model works if OpenRouter carries it, through its Decisions API, which is labelled alpha. Other providers, and your own local models, aren't supported yet. A mistyped model name blocks doc writes with a message saying so, until you fix it.
 - **Other coding tools:** built and tested for Claude Code. The saved-log fallback is ready for tools that give no log, but each tool (Codex, Gemini CLI, Cursor, Copilot, ...) still needs a small adapter for its own field and tool names. Codex 0.165 `codex exec` fired no before/after-tool hooks for shell commands in a test (2026-11-04).
+- **Downloads beside hidden code:** a download's file is skipped when no code running beside it names that file. Code that builds the file's name in pieces (`'pl' + 'an.md'`) while the download runs is not seen. Like forgery below, that's an attack, not drift.
 - **Deliberate forgery:** the guard defends against an agent drifting, not one attacking the guard. An agent that writes fake session logs or fake guard state in an earlier command can make its text look like another session's. Likewise, text typed by a shell command into Claude's temp folder (not judged there), then copied over a doc with its size and date forged to match (`touch -r`), is not seen as changed.
 - **Big writes:** a Write/Edit with more than 600 pieces to judge (lines, with long lines counting once per 1,000 characters) is blocked; write large docs in pieces. A shell write that big is judged 600 pieces per command.
 

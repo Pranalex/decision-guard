@@ -1,6 +1,6 @@
 {
   "name": "decision-guard",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Stops AI agents from writing their own proposals into your docs as if you had decided them",
   "author": {
     "name": "EcossAIah",
@@ -22,6 +22,12 @@
       "type": "string",
       "title": "Decision model",
       "description": "Any decision model on OpenRouter, such as typesafe/jev-1.14. Leave empty for the default, perplexity/pplx-decider-v1.2. List: https://openrouter.ai/rankings/decisions",
+      "default": ""
+    },
+    "backup_model": {
+      "type": "string",
+      "title": "Backup decision model",
+      "description": "Asked only when the decision model is busy (rate limited), down or unreachable. Leave empty for the default, typesafe/jev-1.13. Type none to turn the backup off.",
       "default": ""
     }
   }

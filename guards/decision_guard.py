@@ -34,10 +34,20 @@ PRUNE_DAYS = 2          # snapshot folders of sessions idle this long are delete
 CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
 
 
+# Folders under ~/.claude that programs (Claude Code, its plugins) fill with their own data and logs, never docs
+# for people: e.g. a plugin's log.txt, appended to by its own hooks while this session's commands run.
+CLAUDE_DATA_DIRS = {"plugins", "security", "cache", "debug", "file-history", "paste-cache", "shell-snapshots",
+                    "statsig", "telemetry", "session-env", "backups", "ide", "daemon", "statusline-state", "downloads"}
+
+
 def is_cache(path):
     """Claude Code's own storage under ~/.claude/projects (saved web pages, tool output, subagent logs).
-    Only Claude Code's auto-memory folders (memory/) there hold real docs."""
-    rel = os.path.relpath(os.path.abspath(path), CLAUDE_PROJECTS)
+    Only Claude Code's auto-memory folders (memory/) there hold real docs. Also CLAUDE_DATA_DIRS."""
+    ap = os.path.abspath(path)
+    top = os.path.relpath(ap, os.path.dirname(CLAUDE_PROJECTS)).split(os.sep)
+    if top[0] in CLAUDE_DATA_DIRS:
+        return True
+    rel = os.path.relpath(ap, CLAUDE_PROJECTS)
     if rel.startswith(".."):
         return False
     parts = rel.split(os.sep)
@@ -54,6 +64,10 @@ PENDING_HOURS = 24        # lines that could not be judged are retried at the ne
 PENDING_TRIES = 3         # ...or this many failed tries, then reported as never checked
 MODEL = (os.environ.get("DECISION_GUARD_MODEL") or os.environ.get("CLAUDE_PLUGIN_OPTION_DECISION_MODEL")
          or judge.DEFAULT_MODEL)
+# asked when the main model is busy, down or unreachable; "none" turns the backup off
+BACKUP_MODEL = (os.environ.get("DECISION_GUARD_BACKUP_MODEL") or os.environ.get("CLAUDE_PLUGIN_OPTION_BACKUP_MODEL")
+                or judge.DEFAULT_BACKUP_MODEL).strip()
+BACKUP_MODEL = None if BACKUP_MODEL.lower() in ("none", "off", "no", "") else BACKUP_MODEL
 
 
 # ---------- conversation from the transcript ----------
@@ -441,7 +455,7 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
     convo = conversation(transcript_path)
     if not convo:  # no conversation = no evidence either way; don't guess
         raise RuntimeError("transcript not readable, cannot judge")
-    start, flagged, cost, calls, failed = time.time(), {}, 0.0, 0, None
+    start, flagged, cost, calls, failed, busy, by_backup = time.time(), {}, 0.0, 0, None, None, 0
     try:
         for b in range(0, len(items), LINES_PER_CALL):
             left = min(JUDGE_SECONDS - (time.time() - start), HOOK_T0 + HOOK_SECONDS - time.time())
@@ -453,13 +467,22 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
                 break
             batch = items[b:b + LINES_PER_CALL]
             try:
-                res, c = judge.judge(convo, [pc for _, pc in batch], model=MODEL, batched=True, timeout=left)
+                res, c, used = judge.judge_any(convo, [pc for _, pc in batch], model=MODEL, backup=BACKUP_MODEL,
+                                               batched=True, timeout=left)
+            except judge.JudgeBusy as e:
+                # the service turned us away partway: an outage, not the content's size. Keep what was judged:
+                # flagged lines are still reported; the rest waits (shell writes) or the write is let through
+                # with a warning (nothing flagged so far)
+                if b and (leftover is not None or flagged):
+                    done, busy = items[b][0], str(e)[:120]
+                    break
+                raise
             except judge.JudgeUnavailable:
                 if b and leftover is None:  # earlier calls answered, so size, not an outage, ran out the clock
                     raise judge.ContentRejected("the judge stopped answering partway through this write; "
                                                 "write it in smaller pieces")
                 raise
-            cost, calls = cost + c, calls + 1
+            cost, calls, by_backup = cost + c, calls + 1, by_backup + (used != MODEL)
             for (i, _), (v, p) in zip(batch, res):
                 if v == "BLOCK":
                     flagged[i] = max(flagged.get(i, 0), p)
@@ -475,7 +498,8 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
                "files": list(dict.fromkeys(files or []))[:10],
                "flagged": [ln[:240] for ln, _ in rot],
                **({"unjudged": len(lines) - judged} if judged < len(lines) else {}),
-               **({"failed": failed} if failed else {})}
+               **({"failed": failed} if failed else {}), **({"busy": busy} if busy else {}),
+               **({"backup_calls": by_backup, "backup_model": BACKUP_MODEL} if by_backup else {})}
         if failed is None or calls:  # nothing paid and nothing judged: the error log line covers it
             log(rec)
     if leftover is not None:
@@ -858,9 +882,10 @@ def _seps(body):
             continue
         i += 1
     return out
-_ENV = re.compile(r"^\w+=\S*$")
+_ENV = re.compile(r"^[A-Za-z_]\w*=", re.S)  # X=1, and X="two words" (one word once the quotes are read)
 
 INTERP = re.compile(r"^(?:python[\d.]*|pypy3?|node|nodejs|ruby|perl|php|bun|deno|osascript|Rscript|lua|bash|sh|zsh|dash|fish)$")
+DOWNLOADERS = {"curl", "wget", "http", "https", "xh"}  # save outside text and nothing else (no code they run)
 OUTSIDE_TOOLS = {"curl", "wget", "gh", "glab", "http", "https", "xh", "aws", "gcloud", "az", "kubectl", "docker",
                  "ssh", "nc", "lynx", "w3m", "pandoc", "pbpaste"}
 DECODERS = {"base64", "basenc", "base32", "xxd", "od", "uudecode", "openssl", "gunzip", "gzip", "zcat", "bzip2", "bunzip2",
@@ -1513,6 +1538,17 @@ def repo_untrusted(root, pre=None):
     return not sg or repo_untrusted(sg)
 
 
+def made_boundary(root, made, timeout):
+    """Parents of this session's commits that the session did not make. A branch the session built on holds
+    other sessions' older text too; its tips are all the session's own, so this is where that older text is."""
+    if not made or timeout <= 0:
+        return []
+    out = git_out(root, ["rev-list", "--no-walk=unsorted", "--parents", "--ignore-missing", "--stdin"],
+                  ("\n".join(made) + "\n").encode(), timeout)
+    seen = set(made)
+    return [p for l in (out or b"").decode().splitlines() for p in l.split()[1:] if p not in seen]
+
+
 def _git_old_commits(root, pre, since, cmds, deadline, made):
     if repo_untrusted(root, pre):
         return []
@@ -1532,7 +1568,8 @@ def _git_old_commits(root, pre, since, cmds, deadline, made):
     changed = sorted(set(post["refs"]) ^ set(pre_refs))
     order = ([post["head"], (pre or {}).get("head"), "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD",
               "FETCH_HEAD", "AUTO_MERGE"] + (parents.decode().split() if parents else [])
-             + (stash.decode().split() if stash else []) + _cmd_revs(cmds) + changed + post["refs"])
+             + (stash.decode().split() if stash else []) + _cmd_revs(cmds) + made_boundary(root, sorted(made), left())
+             + changed + post["refs"])
     order = [c for c in dict.fromkeys(order) if c][:GIT_MAX_CANDS * 8]
     chk = git_out(root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
                   ("\n".join(c + "^{commit}" for c in order) + "\n").encode(), left())
@@ -1674,23 +1711,32 @@ def command_writers(cmds, cwd, wrote):
     """What this session's code in the command can write:
     {'any': True if it ran code that can write any file (inline program, a script it wrote, an AI agent),
      'named': [(path words, piped_in)] for text tools that write named files (redirects, sed -i, tee),
-     'fed': argument phrases this session passed to other programs (they may write those words into docs)}."""
-    out = {"any": False, "named": [], "fed": [], "redir": []}
+     'fed': argument phrases this session passed to other programs (they may write those words into docs),
+     'dl': [(command, real path)] files a download tool saves to, 'code': commands that ran this session's code}."""
+    out = {"any": False, "named": [], "fed": [], "redir": [], "dl": [], "code": []}
     for c in cmds:
         dirs = roots_for(cwd, c)
-        prev = ""
+        prev, here = "", cwd  # here: the folder the command is in at this point (after its own cd)
         for toks, piped, raw in segments(c):
             prog, args, path = program(toks)
             if not prog:
                 continue
+            if prog == "cd":
+                here = os.path.normpath(os.path.join(here, os.path.expanduser(args[0]))) if args else \
+                    os.path.expanduser("~")
             upstream, prev = (prev if piped else ""), prog
-            if prog in TEXT_TOOLS and upstream in OUTSIDE_TOOLS:
-                continue  # e.g. curl ... | jq .body > x.md: outside text, reshaped
             targets = [m.group(1) for m in _REDIRECT.finditer(raw)]
+            if prog in DOWNLOADERS or (prog in TEXT_TOOLS and upstream in DOWNLOADERS):
+                # e.g. curl -o x.md, curl ... | jq .body > x.md: the exact files, as paths
+                out["dl"] += [(c, os.path.realpath(x)) for t in targets + download_targets(prog, args)
+                              if not any(ch in t for ch in "*?[$`") for x in _resolve(t, [here])]
+            if prog in TEXT_TOOLS and upstream in OUTSIDE_TOOLS:
+                continue  # outside text, reshaped
             inline = any(re.match(r"^-[A-Za-z]*[ceE]$", a) for a in args) or "<<HEREDOC" in raw \
                 or (prog == "deno" and args[:1] == ["eval"])
             if prog in AI_CLIS or (prog in ("find", "fd", "xargs") and (writes_files(prog, args) or prog == "xargs")):
                 out["any"] = True  # find -exec / xargs run a command this session wrote
+                out["code"].append(c)
                 continue
             if targets and prog not in TEXT_TOOLS and prog not in OUTSIDE_TOOLS and upstream not in OUTSIDE_TOOLS \
                     and (prog in DECODERS or (piped and upstream) or "<<" in raw):
@@ -1703,6 +1749,7 @@ def command_writers(cmds, cwd, wrote):
                              for s in scripts)
             if (INTERP.match(prog) and inline) or own_script:
                 out["any"] = True
+                out["code"].append(c)
                 continue
             if prog in TEXT_TOOLS:
                 edits = [a for a in args if not a.startswith("-")] if (
@@ -1712,9 +1759,11 @@ def command_writers(cmds, cwd, wrote):
                     edits = files if in_place else []
                     if unsafe or any(sed_runs_or_writes(x) for x in scripts):
                         out["any"] = True  # e/w in the script: it can run or write anything, -i or not
+                        out["code"].append(c)
                         continue
                 if writes_files(prog, args) and not edits:
                     out["any"] = True  # sed w, awk > file, sort -o: writes where its own script says
+                    out["code"].append(c)
                     continue
                 if targets or edits or (prog == "tee"):
                     out["named"].append((targets + edits + (args if prog == "tee" else []), piped))
@@ -1729,6 +1778,24 @@ def command_writers(cmds, cwd, wrote):
                     cur = []
             out["fed"] += phrase + [q for q in (a or b for a, b in _QUOTED.findall(raw)) if len(q.split()) >= 2]
     return out
+
+
+def download_targets(prog, args):
+    """Files a download tool is told to save to: curl -o x / --output x / -O (the URL's name), wget -O x."""
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--output=") or a.startswith("--output-document="):
+            out.append(a.split("=", 1)[1])
+        elif a in ("--output", "--output-document") or (re.match(r"^-[A-Za-z]*[oO]$", a)
+                                                         and not (prog == "curl" and a.endswith("O"))):
+            if i + 1 < len(args):
+                out.append(args[i + 1])
+                i += 1
+        elif prog == "curl" and (a == "--remote-name" or re.match(r"^-[A-Za-z]*O[A-Za-z]*$", a)):
+            out += [u.split("?")[0].rstrip("/").rsplit("/", 1)[-1] for u in args if "://" in u]
+        i += 1
+    return [t for t in out if t and t != "-"]
 
 
 def _names(p, words):
@@ -1797,8 +1864,20 @@ def trace(data, d, lines, src, ctx):
         if any(ph in ln for ph in cw["fed"]) or info[ln][1] is not None:
             fed_files.add(src.get(ln, ""))
     # earlier text in git or other docs only matters for lines this session may have written
+    def downloaded(p):
+        """A file a download tool in the command (or a running sibling) saved to, by its exact path, that no
+        words this session handed a program went into, that no code this session ran beside it names
+        (curl -o plan.md & python -c "...plan.md...": judged), and whose downloading command ran no code of
+        the session's own (its script could write the same file). Code that builds the name in pieces is not
+        seen (see Known limits)."""
+        if not p or p in fed_files:
+            return False
+        rp, b = os.path.realpath(p), os.path.basename(p)
+        return not any(b in c for c in cw["code"]) and any(t == rp and c not in cw["code"] for c, t in cw["dl"])
+
     need = [ln for ln, (_, own_t, by) in info.items()
-            if own_t is not None or (not by and (could_write(src.get(ln, "")) or src.get(ln, "") in fed_files))]
+            if own_t is not None or (not by and not downloaded(src.get(ln, ""))
+                                     and (could_write(src.get(ln, "")) or src.get(ln, "") in fed_files))]
     gsrc, dsrc, by_root = {}, None, {}
     for ln in need:
         p = src.get(ln, "")
@@ -1822,6 +1901,9 @@ def trace(data, d, lines, src, ctx):
         if own_t is None and by:
             kinds[ln] = "skip:another session typed it"
             skipped.append({"line": ln[:160], "by": by})
+            continue
+        if own_t is None and downloaded(p):
+            kinds[ln] = "skip:downloaded"  # outside text, even while this session's code ran beside it
             continue
         if ln not in need:
             kinds[ln] = "skip:new text, but nothing this session wrote could have written it"
@@ -2170,7 +2252,12 @@ def bash_post(data):
     left = []
     # saved first, as one more try: if judging fails or the hook is killed, the next command still has them
     add_pending(d, [{**entry[ln], "tries": entry[ln]["tries"] + 1} for ln in todo])
-    rot, _ = find_rot(data.get("transcript_path", ""), todo, "bash: " + names, leftover=left, files=files)
+    try:
+        rot, _ = find_rot(data.get("transcript_path", ""), todo, "bash: " + names, leftover=left, files=files)
+    except judge.JudgeBusy:  # turned away before judging anything: not a try, the lines keep their count
+        drop_pending(d, {(entry[ln]["path"], ln) for ln in todo})
+        add_pending(d, [entry[ln] for ln in todo])
+        raise
     drop_pending(d, {(entry[ln]["path"], ln) for ln in todo})  # judged (or left over, re-added below)
     add_pending(d, [entry[ln] for ln in left])
     if left:
@@ -2308,6 +2395,7 @@ def rejected_message(e):
 
 def main():
     data = json.load(sys.stdin)
+    judge.BUSY_FILE = os.path.join(STATE, "judge-busy")  # shared by hooks and sessions: see judge.BUSY_SECONDS
     event, tool = data.get("hook_event_name"), data.get("tool_name", "")
     unjudged = None
     use_saved_log(data)
@@ -2355,11 +2443,18 @@ def main():
         if unjudged and unjudged[1]:
             try:  # if the write happens, its lines are judged after the next shell command
                 add_pending(session_dir(data.get("session_id")),
-                            [{"line": ln, "path": unjudged[0], "t": time.time(), "tries": 1}
+                            [{"line": ln, "path": unjudged[0], "t": time.time(),
+                              "tries": 0 if isinstance(e, judge.JudgeBusy) else 1}
                              for ln in dict.fromkeys(unjudged[1])])
             except OSError:
                 pass
-        print(json.dumps({"systemMessage": f"decision-guard: check skipped ({str(e)[:120]})"}))
+        if isinstance(e, judge.JudgeBusy):
+            msg = "decision-guard: the decision model is busy (rate limited), so this was not checked" + (
+                "; its lines are checked after a later shell command." if (unjudged and unjudged[1])
+                or tool == "Bash" else ".")
+        else:
+            msg = f"decision-guard: check skipped ({str(e)[:120]})"
+        print(json.dumps({"systemMessage": msg}))
 
 
 if __name__ == "__main__":

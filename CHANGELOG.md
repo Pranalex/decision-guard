@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.3
+
+- Added a backup decision model (`backup_model` setting, default `typesafe/jev-1.13`). It is asked only when the main model is busy (rate limited), down or unreachable, never when the main model refused the content. Type `none` to turn it off.
+- Fixed: merging a branch that this session had built on top of another session's work flagged that other session's lines as this session's. The guard only looked at branch tips, which were all this session's own commits. It now also looks at the commits just before the session's own.
+- Fixed: when the decision model was rate limited (HTTP 429), the guard gave up after 6 seconds, blocked Writes and Edits with "write it in smaller pieces", and used up waiting lines' tries within minutes, so many lines were never checked. Busy replies are now retried for longer, shared across hooks for 30 seconds, treated as an outage rather than a content problem, and no longer count as tries.
+- Fixed: a file downloaded with `curl -o` was judged in full when another command of the same session (for example, a helper agent running inline Python) was running at the same time. Download targets are now skipped unless this session's code in the same command, or code that names the file, could have written to it.
+- Fixed: a setting before a command with spaces in its value (`NAME="two words" curl ...`) hid the program from the guard.
+- Fixed: logs that Claude Code and its plugins keep under `~/.claude` were judged as docs.
+- Tests: two git plumbing tests now use `git update-ref`, since git 2.54 refuses `git branch` there.
+
 ## 0.2.2
 
 - Fixed: docs moved into a repo inside a whole folder (for example from Claude's temp folder) kept their old dates and were not checked. A doc that wasn't there before a shell command is now treated as new, whatever its dates say. Old docs in a folder watched for the first time are still not checked.

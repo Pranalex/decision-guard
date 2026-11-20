@@ -93,9 +93,11 @@ class CostLog(unittest.TestCase):
             f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "use postgres"}}) + "\n")
         self.real = judge.judge
         self.calls = 0
+        self.real_backup, dg.BACKUP_MODEL = dg.BACKUP_MODEL, None  # backup model: see class Backup
 
     def tearDown(self):
         judge.judge = self.real
+        dg.BACKUP_MODEL = self.real_backup
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def logged(self):
@@ -123,6 +125,130 @@ class CostLog(unittest.TestCase):
         r = self.logged()[-1]
         self.assertEqual((r["calls"], round(r["cost"], 4), r["lines"]), (1, 0.01, 0))
         self.assertIn("failed", r)
+
+
+class Busy(CostLog):
+    """The service turns calls away (HTTP 429) partway through: an outage, never "write smaller pieces"."""
+
+    def busy_after(self, n, block=()):
+        def fake(convo, lines, **k):
+            self.calls += 1
+            if self.calls > n:
+                raise judge.JudgeBusy("HTTP 429: rate limit")
+            return [("BLOCK" if l in block else "OK", 0.9) for l in lines], 0.01
+        judge.judge = fake
+
+    def test_write_busy_partway_nothing_flagged_fails_open(self):
+        self.busy_after(1)
+        with self.assertRaises(judge.JudgeBusy):  # main() lets it through with a warning and queues the lines
+            dg.find_rot(self.tp, [f"line number {i} here" for i in range(45)], "Write")
+
+    def test_write_busy_partway_flagged_lines_still_denied(self):
+        self.busy_after(1, block={"line number 3 here"})
+        rot, _ = dg.find_rot(self.tp, [f"line number {i} here" for i in range(45)], "Write")
+        self.assertEqual([ln for ln, _ in rot], ["line number 3 here"])
+        self.assertIn("busy", self.logged()[-1])
+
+    def test_shell_busy_partway_keeps_judged_part(self):
+        self.busy_after(1)
+        left = []
+        rot, _ = dg.find_rot(self.tp, [f"line number {i} here" for i in range(45)], "bash: x.md", leftover=left)
+        self.assertEqual((rot, len(left), self.logged()[-1]["lines"]), ([], 15, 30))
+
+    def test_queued_lines_keep_their_tries_when_busy(self):
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(repo)
+        doc = os.path.join(repo, "a.md")
+        open(doc, "w").write("# A\nPending: rollout plan agreed\n")
+        d = dg.session_dir("s1")
+        dg.add_pending(d, [{"line": "Pending: rollout plan agreed", "path": doc, "t": __import__("time").time(),
+                            "tries": 1}])
+        self.busy_after(0)
+        data = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": "s1", "tool_use_id": "t1",
+                "cwd": repo, "transcript_path": self.tp, "tool_input": {"command": "true"}}
+        for _ in range(5):  # five commands while the service is busy: the line is never given up on
+            with self.assertRaises(judge.JudgeBusy):
+                dg.bash_post(data)
+        self.assertEqual([e["tries"] for e in dg.load(d, "pending.json", [])], [1])
+
+
+class Backup(CostLog):
+    """The backup model answers when the main one is busy, down or unreachable; never when it refused the content."""
+
+    def setUp(self):
+        super().setUp()
+        dg.BACKUP_MODEL = "backup/model"
+        self.models = []
+
+    def main_fails(self, err):
+        def fake(convo, lines, model=None, **k):
+            self.models.append(model)
+            if model == dg.MODEL:
+                raise err
+            return [("BLOCK" if "Decision" in l else "OK", 0.9) for l in lines], 0.01
+        judge.judge = fake
+
+    def test_busy_or_down_main_goes_to_backup(self):
+        for err in (judge.JudgeBusy("HTTP 429"), judge.JudgeUnavailable("HTTP 503"),
+                    judge.JudgeUnavailable("network: timed out")):
+            self.models = []
+            self.main_fails(err)
+            rot, _ = dg.find_rot(self.tp, ["Decision: we use Mongo", "a fact line here"], "Write")
+            self.assertEqual(([ln for ln, _ in rot], self.models), (["Decision: we use Mongo"],
+                                                                    [dg.MODEL, "backup/model"]), err)
+            r = self.logged()[-1]
+            self.assertEqual((r["backup_calls"], r["backup_model"]), (1, "backup/model"))
+
+    def test_refused_content_never_goes_to_backup(self):
+        self.main_fails(judge.ContentRejected("HTTP 400: bad request"))
+        with self.assertRaises(judge.ContentRejected):
+            dg.find_rot(self.tp, ["Decision: we use Mongo"], "Write")
+        self.assertEqual(self.models, [dg.MODEL])
+
+    def test_no_key_never_goes_to_backup(self):
+        self.main_fails(judge.JudgeUnavailable("no OpenRouter API key (...)"))
+        with self.assertRaises(judge.JudgeUnavailable):
+            dg.find_rot(self.tp, ["Decision: we use Mongo"], "Write")
+        self.assertEqual(self.models, [dg.MODEL])
+
+    def test_both_busy_is_busy(self):
+        def fake(convo, lines, model=None, **k):
+            raise judge.JudgeBusy(f"HTTP 429 from {model}")
+        judge.judge = fake
+        with self.assertRaises(judge.JudgeBusy):
+            dg.find_rot(self.tp, ["Decision: we use Mongo"], "Write")
+
+    def test_mistyped_backup_name_is_an_outage_not_a_block(self):
+        def fake(convo, lines, model=None, **k):
+            if model == dg.MODEL:
+                raise judge.JudgeBusy("HTTP 429")
+            raise judge.ContentRejected("HTTP 400: model backup/model does not exist")
+        judge.judge = fake
+        with self.assertRaises(judge.JudgeUnavailable) as cm:
+            dg.find_rot(self.tp, ["Decision: we use Mongo"], "Write")
+        self.assertNotIsInstance(cm.exception, judge.ContentRejected)
+
+    def test_cost_logged_even_when_judging_fails_partway(self):  # with a backup, the backup finishes the write
+        def fake(convo, lines, model=None, **k):
+            self.calls += 1
+            if self.calls == 2:
+                raise judge.JudgeUnavailable("network down")
+            return [("OK", 0.1)] * len(lines), 0.01
+        judge.judge = fake
+        dg.find_rot(self.tp, [f"line number {i} here" for i in range(45)], "Write", files=["/a/plan.md"])
+        r = self.logged()[-1]
+        self.assertEqual((r["calls"], r["lines"], r["backup_calls"]), (2, 45, 1))
+
+    def test_backup_setting(self):
+        import subprocess
+        code = "import decision_guard as d; print(d.BACKUP_MODEL)"
+        env = {k: v for k, v in os.environ.items() if "BACKUP_MODEL" not in k}
+        run = lambda **e: subprocess.run([sys.executable, "-c", code], cwd=os.path.join(HERE, "..", "guards"),
+                                         env={**env, **e}, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(run(), judge.DEFAULT_BACKUP_MODEL)
+        self.assertEqual(run(CLAUDE_PLUGIN_OPTION_BACKUP_MODEL="x/plugin"), "x/plugin")
+        self.assertEqual(run(DECISION_GUARD_BACKUP_MODEL="y/env", CLAUDE_PLUGIN_OPTION_BACKUP_MODEL="x/p"), "y/env")
+        self.assertEqual(run(CLAUDE_PLUGIN_OPTION_BACKUP_MODEL="none"), "None")
 
 
 if __name__ == "__main__":

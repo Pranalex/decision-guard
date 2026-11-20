@@ -3,7 +3,7 @@
 Used by bench/bench.py (testing) and guards/decision_guard.py (the hook), so both
 always run the exact same questions. Talks to OpenRouter's Decisions API.
 """
-import json, os, re, urllib.error, urllib.request
+import json, os, re, time, urllib.error, urllib.request
 
 # Secret scrubber: runs on everything before it leaves the machine.
 # Common secret formats: key=value pairs, CLI flags, URL passwords, bearer tokens, and known key prefixes.
@@ -21,6 +21,20 @@ REDACTIONS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "[REDACTED PRIVATE KEY]"),
 ]
 
+# A "too many requests" reply (HTTP 429) or a busy service (502/503/504) is tried again after these waits
+# (seconds), longer if the service asks, but only while the wait plus RETRY_ROOM seconds for the new try still
+# fits the caller's time limit.
+RETRY_WAITS = (2, 4, 8, 16)
+RETRY_ROOM = 3
+BUSY_CODES = (429, 502, 503, 504)
+# After a model stays busy through every retry, calls to it for BUSY_SECONDS fail at once (or go straight to the
+# backup model) instead of each hook waiting out its own retries. BUSY_FILE (set by the guard) is the base path
+# of one stamp file per model, shared across hooks and sessions.
+BUSY_FILE = None
+BUSY_SECONDS = 30
+# Room kept for the backup model when the main one fails: it gets at least this share of the time limit.
+BACKUP_SHARE, BACKUP_MAX_SECONDS = 0.5, 20
+
 
 class ContentRejected(RuntimeError):
     """The judge could not judge THIS content (rejected request, malformed answer, too much text).
@@ -31,6 +45,33 @@ class JudgeUnavailable(RuntimeError):
     """Network down, service error, rate limit, missing key: the guard fails open with a warning."""
 
 
+class JudgeBusy(JudgeUnavailable):
+    """The service turned the call away (rate limit, overloaded). Not the content's fault, and not a failed
+    try at judging it: lines waiting for a check keep their tries."""
+
+
+def busy_path(model):
+    return f"{BUSY_FILE}-{re.sub(r'[^A-Za-z0-9._-]', '_', model or '')}" if BUSY_FILE else None
+
+
+def busy_recently(model):
+    try:
+        p = busy_path(model)
+        return bool(p) and 0 <= time.time() - os.path.getmtime(p) < BUSY_SECONDS  # never "for good"
+    except OSError:
+        return False
+
+
+def mark_busy(model):
+    p = busy_path(model)
+    if p:
+        try:
+            with open(p, "w"):
+                pass
+        except OSError:
+            pass
+
+
 def redact(text):
     for rx, rep in REDACTIONS:
         text = rx.sub(rep, text)
@@ -38,6 +79,7 @@ def redact(text):
 
 ENDPOINT = os.environ.get("DECISION_GUARD_ENDPOINT", "https://openrouter.ai/api/alpha/decisions")  # override: proxies, tests
 DEFAULT_MODEL = "perplexity/pplx-decider-v1.2"
+DEFAULT_BACKUP_MODEL = "typesafe/jev-1.13"  # used only when the main model is busy, down or unreachable
 # The OpenRouter key comes from the plugin's saved setting if installed as a plugin, then the
 # OPENROUTER_API_KEY environment variable, then an env file:
 # DECISION_GUARD_ENV_FILE if set, else ~/.config/decision-guard/.env (a line OPENROUTER_API_KEY=...).
@@ -73,18 +115,33 @@ def post(body, timeout=120):
     body = {**body, "provider": {"data_collection": "deny"}}
     req = urllib.request.Request(ENDPOINT, json.dumps(body).encode(),
                                  {"Content-Type": "application/json", "Authorization": "Bearer " + key})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        msg = f"HTTP {e.code}: {e.read()[:200].decode(errors='ignore')}"
-        if e.code in (400, 413, 422):  # the request itself (our content) was refused
-            raise ContentRejected(msg)
-        raise JudgeUnavailable(msg)
-    except ValueError as e:  # body was not JSON
-        raise JudgeUnavailable(f"unreadable response: {e}")
-    except (urllib.error.URLError, OSError) as e:
-        raise JudgeUnavailable(f"network: {e}")
+    if busy_recently(body.get("model")):
+        raise JudgeBusy(f"{body.get('model')} was busy (rate limited) under {BUSY_SECONDS}s ago; not retried yet")
+    deadline, waits = time.time() + timeout, list(RETRY_WAITS)
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=max(1, deadline - time.time())) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            msg = f"HTTP {e.code}: {e.read()[:200].decode(errors='ignore')}"
+            if e.code in (400, 413, 422):  # the request itself (our content) was refused
+                raise ContentRejected(msg)
+            if e.code in BUSY_CODES:
+                asked = (e.headers.get("Retry-After") or "") if e.headers else ""
+                asked = int(asked) if asked.isdigit() else 0
+                if waits:  # "too many requests" / busy: wait and try again, if the time limit allows
+                    wait = max(waits.pop(0), asked)
+                    if time.time() + wait + RETRY_ROOM <= deadline:
+                        time.sleep(wait)
+                        continue
+                if not waits or asked >= BUSY_SECONDS:
+                    mark_busy(body.get("model"))  # busy through every retry, or asked for a long wait: others wait
+                raise JudgeBusy(msg)
+            raise JudgeUnavailable(msg)
+        except ValueError as e:  # body was not JSON
+            raise JudgeUnavailable(f"unreadable response: {e}")
+        except (urllib.error.URLError, OSError) as e:
+            raise JudgeUnavailable(f"network: {e}")
 
 
 def questions_for(line, prefix=""):
@@ -123,6 +180,34 @@ def combine(answers, prefix=""):
     p_block = p_claim * max(p_direct, p_split)  # facts/descriptions make no choice claim -> never rot
     blocked = p_claim >= 0.5 and (p_direct >= 0.5 or p_split >= 0.5)
     return ("BLOCK" if blocked else "OK"), p_block
+
+
+def judge_any(conversation, lines, model=DEFAULT_MODEL, backup=None, batched=True, timeout=120):
+    """judge() with the main model; if it is busy, down or unreachable (never when it refused the content), the same
+    lines go to the backup model. Returns (results, cost, model that answered)."""
+    if not backup or backup == model:
+        return judge(conversation, lines, model=model, batched=batched, timeout=timeout) + (model,)
+    t0 = time.time()
+    room = min(BACKUP_MAX_SECONDS, timeout * BACKUP_SHARE)
+    try:
+        return judge(conversation, lines, model=model, batched=batched, timeout=timeout - room) + (model,)
+    except JudgeUnavailable as e:
+        if str(e).startswith("no OpenRouter API key"):
+            raise  # the backup has no key either
+        main = e
+    left = timeout - (time.time() - t0)
+    if left < RETRY_ROOM:
+        raise main
+    try:
+        return judge(conversation, lines, model=backup, batched=batched, timeout=left) + (backup,)
+    except JudgeBusy as e:
+        raise main if isinstance(main, JudgeBusy) else JudgeUnavailable(f"{main}; backup {backup}: {e}")
+    except JudgeUnavailable as e:
+        raise JudgeUnavailable(f"{main}; backup {backup}: {e}")
+    except ContentRejected as e:
+        if "does not exist" in str(e) or "not a valid model" in str(e):
+            raise JudgeUnavailable(f"{main}; backup model {backup} not found: {str(e)[:120]}")  # a setting, not content
+        raise
 
 
 def judge(conversation, lines, model=DEFAULT_MODEL, batched=True, timeout=120):

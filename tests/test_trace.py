@@ -102,6 +102,12 @@ class Trace(unittest.TestCase):
         out = dg.bash_post({**data, "hook_event_name": "PostToolUse"})
         return {dg.STATUS_SUFFIX.sub("", l) for l in self.judged}, out
 
+    def sibling(self, cmd, cwd=None):
+        """Another command of this session (a sub-agent's) that started and is still running."""
+        tid = self.typed("me", {"command": cmd}, name="Bash")
+        dg.bash_pre({"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "me", "tool_use_id": tid,
+                     "cwd": cwd or self.repo, "transcript_path": self.log_path("me"), "tool_input": {"command": cmd}})
+
     def prime(self, cwd=None):
         """The session's first command: the guard takes its first copy of every doc."""
         return self.run_cmd("true", cwd=cwd)
@@ -153,6 +159,19 @@ class Trace(unittest.TestCase):
         got, _ = self.run_cmd("git switch -q work")
         # the commit was made by this session, so it is not "history from before": its text is still the session's
         self.assertEqual(got, {"- Mine: deploy on Tuesdays"})
+
+    def test_merge_of_branch_built_on_others_work(self):
+        # another session's decision log sits on feat; this session adds its own commit on top, then merges feat.
+        # Every branch tip is now this session's own commit, yet the older line is other people's history.
+        self.git_repo({"notes.md": "# Notes\n"},
+                      {"feat": {"decisions.md": "| Q2 | Cache: SQLite (chosen by the team lead) |\n"}})
+        self.prime()
+        got, _ = self.run_cmd('git switch -q feat && echo "- Mine: deploy on Tuesdays" >> decisions.md '
+                              '&& git commit -qam w && echo "# Notes, again" >> notes.md && git commit -qam w2 '
+                              '&& git switch -q main')  # two own commits: the tip's parent is the session's too
+        self.assertEqual(got, set())  # the file left with the switch back
+        got, _ = self.run_cmd("git merge -q --ff-only feat")
+        self.assertEqual(got, {"- Mine: deploy on Tuesdays", "# Notes, again"})  # only the session's own lines
 
     def test_unchecked_line_follows_a_move(self):
         self.git_repo({"a.md": "# A\nPending: rollout plan agreed\n"})
@@ -233,6 +252,77 @@ class Trace(unittest.TestCase):
         self.assertEqual(self.run_cmd(f"curl -s -o spec.md file://{outside}/spec.md")[0], set())
         self.assertEqual(self.run_cmd(f"curl -s file://{outside}/spec.md > spec2.md")[0], set())
 
+    def test_download_skipped_while_sibling_runs_code(self):
+        # one helper agent downloads a file while another helper of the same session runs inline Python
+        outside = os.path.join(self.tmp, "outside")
+        self.write("CHANGELOG.md", "- Fixed: the export button now saves PDFs\n", root=outside)
+        self.git_repo({"notes.md": "# Notes\n"})
+        self.prime()
+        self.sibling("python3 -I - <<'EOF'\nprint(1)\nEOF")
+        self.assertEqual(self.run_cmd(f'NOTE="two words" curl -s file://{outside}/CHANGELOG.md '
+                                      "-o cl.md")[0], set())
+        self.assertEqual(self.run_cmd(f"curl -s file://{outside}/CHANGELOG.md | sed 's/a/a/' > cl2.md")[0], set())
+
+    def test_download_then_own_code_on_same_file_judged(self):
+        outside = os.path.join(self.tmp, "outside")
+        self.write("vendor.md", "# Vendor notes\n", root=outside)
+        self.git_repo({"notes.md": "# Notes\n"})
+        self.prime()
+        got, _ = self.run_cmd(f"curl -s file://{outside}/vendor.md -o plan.md && python3 -c \"open('plan.md','a')"
+                              f".write('Decision: we use Mongo\\n')\"")
+        self.assertIn("Decision: we use Mongo", got)  # the downloaded line may be judged too: code ran on the file
+        self.sibling("python3 -c \"open('plan2.md','a').write('Decision: drop SSO\\n')\"")
+        got, _ = self.run_cmd(f"curl -s file://{outside}/vendor.md -o plan2.md", during=lambda: self.sh(
+            "python3 -c \"open('plan2.md','a').write('Decision: drop SSO\\n')\""))
+        self.assertIn("Decision: drop SSO", got)
+
+    def test_download_elsewhere_does_not_hide_own_code(self):  # review finding: name-only / wildcard match
+        outside = os.path.join(self.tmp, "outside")
+        self.write("x.md", "# X\n", root=outside)
+        other = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(other)
+        self.git_repo({"notes.md": "# Notes\n"})
+        self.prime()
+        self.sibling(f"curl -s file://{outside}/x.md -o {other}/plan.md; curl -s file://{outside}/x.md -o '{other}/*.md'")
+        got, _ = self.run_cmd("python3 -c \"open('pl'+'an.md','a').write('Decision: we use Mongo\\n')\"")
+        self.assertEqual(got, {"Decision: we use Mongo"})
+
+    def test_download_with_handed_words_judged(self):  # review finding: an API echoing the session's words
+        outside = os.path.join(self.tmp, "outside")
+        self.write("reply.md", "Decision: we Adopt Postgres everywhere\n", root=outside)
+        self.git_repo({"notes.md": "# Notes\n"})
+        self.prime()
+        self.sibling("python3 -I - <<'EOF'\nprint(1)\nEOF")
+        got, _ = self.run_cmd(f"curl -s -H 'Adopt Postgres' file://{outside}/reply.md -o plan.md")
+        self.assertEqual(got, {"Decision: we Adopt Postgres everywhere"})
+
+    def test_download_in_other_folder_does_not_hide_same_name(self):  # review finding: cd elsewhere && curl
+        outside = os.path.join(self.tmp, "outside")
+        self.write("x.md", "# X\n", root=outside)
+        self.git_repo({"notes.md": "# Notes\n"})
+        self.prime()
+        self.sibling(f"cd {outside} && curl -s file://{outside}/x.md -o plan.md")
+        got, _ = self.run_cmd("python3 -c \"open('pl'+'an.md','a').write('Decision: we use Mongo\\n')\"")
+        self.assertEqual(got, {"Decision: we use Mongo"})
+
+    def test_download_after_cd_skipped(self):
+        outside = os.path.join(self.tmp, "outside")
+        self.write("CHANGELOG.md", "- Fixed: the export button now saves PDFs\n", root=outside)
+        self.git_repo({"notes.md": "# Notes\n"})
+        os.makedirs(os.path.join(self.repo, "sub"))
+        self.prime()
+        self.sibling("python3 -I - <<'EOF'\nprint(1)\nEOF")
+        self.assertEqual(self.run_cmd(f"cd sub && curl -s file://{outside}/CHANGELOG.md -o cl.md")[0], set())
+
+    def test_claude_data_folders_not_watched(self):
+        home = os.path.dirname(dg.CLAUDE_PROJECTS)
+        log = self.write("plugins/some-plugin/log.txt", "[2026-01-01 00:00:00] started\n", root=home)
+        self.git_repo({"notes.md": "# Notes\n"})
+        self.prime(cwd=home)
+        self.sibling("python3 -I - <<'EOF'\nprint(1)\nEOF", cwd=home)
+        got, _ = self.run_cmd("true", cwd=home, during=lambda: open(log, "a").write("We decided: ship Friday\n"))
+        self.assertEqual(got, set())
+
     def test_project_script_not_written_by_session_skipped(self):
         self.git_repo({"notes.md": "# Notes\n", "tools/gen.py": "print('Feed: vendor chose gRPC')\n"})
         self.prime()
@@ -276,7 +366,7 @@ class Trace(unittest.TestCase):
         # command 1: own text into a commit on another branch, no working-tree doc touched
         self.run_cmd("b=$(printf '# Decisions\\n- Decision: move to Mongo\\n' | git hash-object -w --stdin) && "
                      "git update-index --add --cacheinfo 100644,$b,DECISIONS.md && "
-                     "t=$(git write-tree) && c=$(git commit-tree $t -p HEAD -m x) && git branch side $c && "
+                     "t=$(git write-tree) && c=$(git commit-tree $t -p HEAD -m x) && git update-ref refs/heads/side $c && "
                      "git reset -q")
         got, _ = self.run_cmd("git checkout side -- DECISIONS.md")
         self.assertEqual(got, {"- Decision: move to Mongo"})
@@ -385,7 +475,7 @@ class Trace(unittest.TestCase):
         b = base64.b64encode(b"# Decisions\n- Decision: move to Mongo\n").decode()
         self.run_cmd(f"h=$(echo {b} | base64 -d | git hash-object -w --stdin) && "
                      "git update-index --add --cacheinfo 100644,$h,DECISIONS.md && t=$(git write-tree) && "
-                     "c=$(git commit-tree $t -p HEAD -m x) && git branch side $c && git reset -q")
+                     "c=$(git commit-tree $t -p HEAD -m x) && git update-ref refs/heads/side $c && git reset -q")
         got, _ = self.run_cmd("git checkout side -- DECISIONS.md")
         self.assertEqual(got, {"- Decision: move to Mongo"})
 

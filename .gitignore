@@ -1,3 +1,18 @@
+# Allow-list: everything is ignored unless listed here. A new file stays private until it is added on purpose.
+/*
+!/.claude-plugin/
+!/.gitignore
+!/CHANGELOG.md
+!/LICENSE
+!/README.md
+!/assets/
+!/bench/
+!/guards/
+!/hooks/
+!/settings.example.json
+!/tests/
+
+# Inside the allowed folders, still never published
 .env
 *.env
 __pycache__/
@@ -5,3 +20,6 @@ __pycache__/
 *.bak*
 .DS_Store
 tests/cards/
+tests/replay_answers.py
+tests/local/
+bench/results/local/
