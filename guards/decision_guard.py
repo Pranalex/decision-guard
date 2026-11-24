@@ -17,7 +17,7 @@ Hook events (see settings.json):
   only fingerprints (hashes) for fast lookup.
 Fails open (with a visible warning) if the model can't be reached.
 """
-import fcntl, hashlib, json, os, re, shutil, sys, time
+import fcntl, hashlib, json, os, re, shutil, sys, tempfile, time
 from html.parser import HTMLParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -52,6 +52,35 @@ def is_cache(path):
         return False
     parts = rel.split(os.sep)
     return len(parts) >= 2 and parts[1] != "memory" and (len(parts) > 2 or os.path.isdir(path))
+
+
+def _temp_roots():
+    """System temp folders (and Claude's scratchpads inside them): working files, not records. Text that leaves
+    them for a watched doc is judged there. DECISION_GUARD_JUDGE_TEMP=1 judges them too (the tests' repos live there)."""
+    if os.environ.get("DECISION_GUARD_JUDGE_TEMP") == "1":
+        return ()
+    out, home = set(), {os.path.abspath(os.path.expanduser("~")), os.path.realpath(os.path.expanduser("~"))}
+    for x in ("/tmp", "/var/tmp", "/var/folders", tempfile.gettempdir(), os.environ.get("TMPDIR", "")):
+        if x and x.strip("/"):
+            for r in {os.path.abspath(x).rstrip("/"), os.path.realpath(x).rstrip("/")}:
+                # a temp setting pointing at the home folder (or above it) would skip every project: ignore it
+                if r and not any(h == r or h.startswith(r + "/") for h in home):
+                    out.add(r)
+    return tuple(sorted(out))
+
+
+TEMP_ROOTS = _temp_roots()
+
+
+def _under_temp(p):
+    return any(p == r or p.startswith(r + "/") for r in TEMP_ROOTS)
+
+
+def is_temp(path):
+    """In a temp folder both as named and after following links: a link either way (doc -> temp, temp -> doc) is judged."""
+    return bool(path) and _under_temp(os.path.abspath(path)) and _under_temp(os.path.realpath(path))
+
+
 CONTEXT_CHARS = 40000      # ~10K tokens of conversation
 LINES_PER_CALL = 30        # 4 questions per line; API max is 128 questions
 MAX_LINES = 600           # more pieces than this in one write: denied ("write it in smaller pieces"), never skipped
@@ -244,9 +273,9 @@ def notebook_cell_type(ti):
 
 
 def in_temp(path):
-    """Write/Edit target inside Claude's cache area, both as named and after following links:
-    a link either way (doc -> cache, cache -> doc) is judged. Temp folders aren't exempt: text could escape from them."""
-    return bool(path) and is_cache(os.path.abspath(path)) and is_cache(os.path.realpath(path))
+    """Write/Edit target inside Claude's cache area or a temp folder, both as named and after following links:
+    a link either way (doc -> cache, cache -> doc) is judged. Text copied out of them is judged where it lands."""
+    return bool(path) and ((is_cache(os.path.abspath(path)) and is_cache(os.path.realpath(path))) or is_temp(path))
 
 
 def lines_for_tool(tool, ti):
@@ -434,6 +463,42 @@ def pieces(ln):
     return [(p if p.startswith(head) else head + " [...] " + p) + suffix for p in parts]
 
 
+OK_FILE = [None]  # set by main(): this session's lines judged OK, keyed to what the user has said so far
+
+
+def user_mark(convo):
+    """Changes whenever the user says or answers something new: a line judged OK stays OK only until then."""
+    return hashlib.sha1("\n".join(l for l in convo.split("\n") if l.startswith("USER")).encode()).hexdigest()[:16]
+
+
+def _ok_key(mark, ln):
+    return mark + " " + hashlib.sha1(ln.encode("utf-8", "ignore")).hexdigest()[:24]
+
+
+def judged_ok(mark):
+    try:
+        with open(OK_FILE[0]) as f:
+            return {k.rstrip("\n") for k in f if k.startswith(mark + " ")}
+    except (OSError, TypeError):
+        return set()
+
+
+def remember_ok(mark, lines):
+    """Lines judged OK under this mark are not paid for again (another command rewrites the same file, a
+    copy, a retry). Keys from before the user's last message are dropped: they can't be used again."""
+    if not OK_FILE[0] or not lines:
+        return
+    try:
+        keep = judged_ok(mark)
+        keep |= {_ok_key(mark, ln) for ln in lines}
+        tmp = f"{OK_FILE[0]}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            f.write("".join(k + "\n" for k in sorted(keep)))
+        os.replace(tmp, OK_FILE[0])
+    except OSError:
+        pass
+
+
 def find_rot(transcript_path, lines, where="", leftover=None, files=None):
     """Judge lines; a line is rot if any of its pieces is judged BLOCK. Returns (rot, cost).
     leftover=None (writes not made yet): more than MAX_LINES pieces is refused; running out of time fails open.
@@ -442,6 +507,18 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
     lines = list(dict.fromkeys(lines))
     if not lines:
         return [], 0.0
+    convo = conversation(transcript_path)
+    if not convo:  # no conversation = no evidence either way; don't guess
+        raise RuntimeError("transcript not readable, cannot judge")
+    mark = user_mark(convo)
+    ok = judged_ok(mark)
+    again = [ln for ln in lines if _ok_key(mark, ln) in ok]
+    if again:
+        lines = [ln for ln in lines if _ok_key(mark, ln) not in ok]
+        if not lines:
+            log({"session": os.path.basename(transcript_path)[:8], "where": where, "already_ok": len(again),
+                 "files": list(dict.fromkeys(files or []))[:10]})
+            return [], 0.0
     # scrub secrets from the whole line BEFORE splitting: a cut through a key would leave unscrubbable fragments
     items = [(i, pc) for i, ln in enumerate(lines) for pc in pieces(judge.redact(ln))]
     done = len(lines)  # lines before this index get fully judged
@@ -452,9 +529,6 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
                                         f"{LINE_CHARS:,} characters); the limit is {MAX_LINES}. "
                                         "Write the document in smaller pieces.")
         items = [x for x in items if x[0] < done]
-    convo = conversation(transcript_path)
-    if not convo:  # no conversation = no evidence either way; don't guess
-        raise RuntimeError("transcript not readable, cannot judge")
     start, flagged, cost, calls, failed, busy, by_backup = time.time(), {}, 0.0, 0, None, None, 0
     try:
         for b in range(0, len(items), LINES_PER_CALL):
@@ -494,7 +568,7 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
         rot = [(lines[i], p) for i, p in sorted(flagged.items()) if i < judged]
         rec = {"session": os.path.basename(transcript_path)[:8], "where": where, "lines": judged,
                "pieces": len(items), "rot": len(rot), "cost": cost, "calls": calls,
-               "secs": round(time.time() - start, 1),
+               "secs": round(time.time() - start, 1), **({"already_ok": len(again)} if again else {}),
                "files": list(dict.fromkeys(files or []))[:10],
                "flagged": [ln[:240] for ln, _ in rot],
                **({"unjudged": len(lines) - judged} if judged < len(lines) else {}),
@@ -502,6 +576,8 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
                **({"backup_calls": by_backup, "backup_model": BACKUP_MODEL} if by_backup else {})}
         if failed is None or calls:  # nothing paid and nothing judged: the error log line covers it
             log(rec)
+        if failed is None:
+            remember_ok(mark, [ln for i, ln in enumerate(lines[:judged]) if i not in flagged])
     if leftover is not None:
         leftover += lines[done:]
     return rot, cost
@@ -559,7 +635,7 @@ def named_docs(command, dirs):
         if tok.lower().endswith(DOC_EXT):
             for d in dirs:
                 p = os.path.normpath(os.path.join(d, os.path.expanduser(tok)))
-                if os.path.isfile(p) and not is_cache(p):
+                if os.path.isfile(p) and not is_cache(p) and not is_temp(p):
                     out.append(p)
     return out
 
@@ -579,6 +655,8 @@ def scan(roots, command=""):
         root = git_root(start)
         max_depth = 8 if root else 2
         root = root or start
+        if is_temp(root):
+            continue  # working files, not records (see _temp_roots)
         base_depth = root.rstrip("/").count("/")
         for d, dirs, files in os.walk(root):
             if time.time() - t0 > SCAN_SECONDS or len(found) >= MAX_FILES:
@@ -2226,6 +2304,8 @@ def bash_post(data):
     now, retry, gave_up = time.time(), [], []
     follow_until = now + 1.5
     for e in queued:
+        if is_temp(e["path"]):
+            continue  # waiting from before temp folders were skipped
         if not still_in_file(e):
             p = moved_to(e, ctx["paths"], follow_until)
             if not p:
@@ -2396,6 +2476,8 @@ def rejected_message(e):
 def main():
     data = json.load(sys.stdin)
     judge.BUSY_FILE = os.path.join(STATE, "judge-busy")  # shared by hooks and sessions: see judge.BUSY_SECONDS
+    if data.get("session_id"):
+        OK_FILE[0] = os.path.join(session_dir(data["session_id"]), "judged-ok.txt")
     event, tool = data.get("hook_event_name"), data.get("tool_name", "")
     unjudged = None
     use_saved_log(data)
@@ -2448,7 +2530,11 @@ def main():
                              for ln in dict.fromkeys(unjudged[1])])
             except OSError:
                 pass
-        if isinstance(e, judge.JudgeBusy):
+        if isinstance(e, judge.JudgeOverBudget):
+            msg = "decision-guard: the OpenRouter key's spending limit is reached, so this was not checked" + (
+                "; its lines are checked after a later shell command, once the limit resets." if (unjudged and unjudged[1])
+                or tool == "Bash" else ".")
+        elif isinstance(e, judge.JudgeBusy):
             msg = "decision-guard: the decision model is busy (rate limited), so this was not checked" + (
                 "; its lines are checked after a later shell command." if (unjudged and unjudged[1])
                 or tool == "Bash" else ".")

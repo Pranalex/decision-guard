@@ -7,6 +7,7 @@ Run: python3 tests/test_cost.py
 import json, os, shutil, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+os.environ.setdefault("DECISION_GUARD_JUDGE_TEMP", "1")  # test repos live in temp folders
 sys.path.insert(0, os.path.join(HERE, "..", "guards"))
 import decision_guard as dg  # noqa: E402
 import judge  # noqa: E402
@@ -73,15 +74,53 @@ class Skips(unittest.TestCase):
         finally:
             shutil.rmtree(link_dir, ignore_errors=True)
 
-    def test_claude_temp_folder_is_judged_cache_is_not(self):
-        ti = {"content": "We will use Postgres for storage."}
-        self.assertTrue(dg.lines_for_tool("Write", {**ti, "file_path": CLAUDE_TMP + "/p/s/scratchpad/n.md"})[1])
-        self.assertTrue(dg.lines_for_tool("Write", {**ti, "file_path": "/tmp/claude-lookalike/n.md"})[1])
-        cache = os.path.expanduser("~/.claude/projects/-x/session/tool-results/n.md")  # Claude's own storage
-        self.assertEqual(dg.lines_for_tool("Write", {**ti, "file_path": cache})[1], [])
-        self.assertTrue(dg.lines_for_tool("Write", {**ti, "file_path": os.path.join(self.tmp, "plan.md")})[1])
-        mem = os.path.expanduser("~/.claude/projects/-x/memory/note.md")  # auto-memory is a real doc
-        self.assertTrue(dg.lines_for_tool("Write", {**ti, "file_path": mem})[1])
+    def test_temp_folders_skipped_cache_skipped_docs_judged(self):
+        real_roots = dg.TEMP_ROOTS
+        os.environ.pop("DECISION_GUARD_JUDGE_TEMP")
+        try:
+            dg.TEMP_ROOTS = dg._temp_roots()  # as installed: temp folders are working files, not records
+        finally:
+            os.environ["DECISION_GUARD_JUDGE_TEMP"] = "1"
+        try:
+            ti = {"content": "We will use Postgres for storage."}
+            for p in (CLAUDE_TMP + "/p/s/scratchpad/n.md", "/tmp/claude-lookalike/n.md", "/private/tmp/x/n.md",
+                      os.path.join(tempfile.gettempdir(), "n.md"), os.path.join(self.tmp, "plan.md")):
+                self.assertEqual(dg.lines_for_tool("Write", {**ti, "file_path": p})[1], [], p)
+            cache = os.path.expanduser("~/.claude/projects/-x/session/tool-results/n.md")  # Claude's own storage
+            self.assertEqual(dg.lines_for_tool("Write", {**ti, "file_path": cache})[1], [])
+            doc = os.path.expanduser("~/no-such-project-dg/plan.md")  # a real project folder
+            self.assertTrue(dg.lines_for_tool("Write", {**ti, "file_path": doc})[1])
+            mem = os.path.expanduser("~/.claude/projects/-x/memory/note.md")  # auto-memory is a real doc
+            self.assertTrue(dg.lines_for_tool("Write", {**ti, "file_path": mem})[1])
+            self.assertFalse(dg.is_temp("/tmpfoo/n.md"))  # only the temp folders themselves
+            for bad in (os.path.expanduser("~"), os.path.dirname(os.path.expanduser("~"))):
+                old = os.environ.pop("DECISION_GUARD_JUDGE_TEMP"), os.environ.get("TMPDIR")
+                os.environ["TMPDIR"] = bad  # a temp setting pointing at home must not switch the guard off there
+                try:
+                    roots = dg._temp_roots()
+                finally:
+                    os.environ["DECISION_GUARD_JUDGE_TEMP"] = old[0]
+                    if old[1] is None:
+                        os.environ.pop("TMPDIR")
+                    else:
+                        os.environ["TMPDIR"] = old[1]
+                self.assertNotIn(bad, roots)
+                self.assertFalse(any(os.path.expanduser("~").startswith(r + "/") for r in roots))
+            # a link from a real project folder into a temp folder is still judged
+            home_dir = tempfile.mkdtemp(prefix="dgtest-", dir=os.path.expanduser("~"))
+            try:
+                link = os.path.join(home_dir, "decisions.md")
+                os.symlink(os.path.join(self.tmp, "t.md"), link)
+                self.assertTrue(dg.lines_for_tool("Write", {**ti, "file_path": link})[1])
+                # and the shell watch skips a temp folder but not a project folder
+                open(os.path.join(self.tmp, "a.md"), "w").close()
+                open(os.path.join(home_dir, "b.md"), "w").close()
+                self.assertEqual(list(dg.scan([self.tmp])), [])
+                self.assertIn(os.path.join(home_dir, "b.md"), dg.scan([home_dir]))
+            finally:
+                shutil.rmtree(home_dir, ignore_errors=True)
+        finally:
+            dg.TEMP_ROOTS = real_roots
 
 
 class CostLog(unittest.TestCase):
@@ -94,6 +133,7 @@ class CostLog(unittest.TestCase):
         self.real = judge.judge
         self.calls = 0
         self.real_backup, dg.BACKUP_MODEL = dg.BACKUP_MODEL, None  # backup model: see class Backup
+        dg.OK_FILE[0] = None  # memory of lines judged OK: see class Remembered
 
     def tearDown(self):
         judge.judge = self.real
@@ -125,6 +165,82 @@ class CostLog(unittest.TestCase):
         r = self.logged()[-1]
         self.assertEqual((r["calls"], round(r["cost"], 4), r["lines"]), (1, 0.01, 0))
         self.assertIn("failed", r)
+
+
+class Remembered(CostLog):
+    """A line judged OK is not paid for again in the same session, until the user says something new."""
+
+    def setUp(self):
+        super().setUp()
+        dg.OK_FILE[0] = os.path.join(self.tmp, "judged-ok.txt")
+        self.block = set()
+
+        def fake(convo, lines, **k):
+            self.calls += 1
+            return [("BLOCK" if l in self.block else "OK", 0.9) for l in lines], 0.01
+        judge.judge = fake
+
+    def tearDown(self):
+        dg.OK_FILE[0] = None
+        super().tearDown()
+
+    def say(self, text):
+        with open(self.tp, "a") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+
+    def test_same_lines_judged_once(self):
+        lines = ["Storage: Postgres", "Cache: none for now"]
+        dg.find_rot(self.tp, lines, "bash: a.md")
+        dg.find_rot(self.tp, lines, "bash: a.md")
+        dg.find_rot(self.tp, list(reversed(lines)) + ["Queue: Redis"], "bash: b.md")
+        self.assertEqual(self.calls, 2)  # the third call judged only the new line
+        self.assertEqual(self.logged()[-1]["lines"], 1)
+        self.assertEqual(self.logged()[-1]["already_ok"], 2)
+
+    def test_judged_again_after_the_user_says_something(self):
+        dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+        self.say("actually, no postgres")
+        dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+        self.assertEqual(self.calls, 2)
+
+    def test_judged_again_after_a_question_box_answer(self):
+        dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+        with open(self.tp, "a") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "q1", "content": "The user answered: SQLite"}]}}) + "\n")
+        dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+        self.assertEqual(self.calls, 2)
+
+    def test_flagged_lines_are_judged_every_time(self):
+        self.block = {"Storage: Postgres"}
+        for _ in range(2):
+            rot, _ = dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+            self.assertEqual([ln for ln, _ in rot], ["Storage: Postgres"])
+        self.assertEqual(self.calls, 2)
+
+    def test_lines_not_judged_are_not_remembered(self):
+        def down(convo, lines, **k):
+            raise judge.JudgeUnavailable("network down")
+        judge.judge = down
+        with self.assertRaises(judge.JudgeUnavailable):
+            dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+        self.assertEqual(dg.judged_ok(dg.user_mark(dg.conversation(self.tp))), set())
+
+    def test_left_over_lines_are_not_remembered(self):
+        left = []
+        lines = [f"line number {i} here" for i in range(dg.MAX_LINES + 5)]
+        dg.find_rot(self.tp, lines, "bash: x.md", leftover=left)
+        self.assertEqual(len(left), 5)
+        calls = self.calls
+        dg.find_rot(self.tp, lines, "bash: x.md", leftover=[])
+        self.assertEqual(self.calls, calls + 1)  # only the 5 left over were sent
+        self.assertEqual(self.logged()[-1]["lines"], 5)
+
+    def test_sessions_do_not_share_memory(self):
+        dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+        dg.OK_FILE[0] = os.path.join(self.tmp, "other-session-ok.txt")
+        dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+        self.assertEqual(self.calls, 2)
 
 
 class Busy(CostLog):
@@ -170,6 +286,42 @@ class Busy(CostLog):
             with self.assertRaises(judge.JudgeBusy):
                 dg.bash_post(data)
         self.assertEqual([e["tries"] for e in dg.load(d, "pending.json", [])], [1])
+
+
+class OverBudget(CostLog):
+    """The key's spending limit is reached: nothing is given up on, and nothing asks the service again for a while."""
+
+    def test_queued_lines_keep_their_tries(self):
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(repo)
+        doc = os.path.join(repo, "a.md")
+        open(doc, "w").write("# A\nPending: rollout plan agreed\n")
+        d = dg.session_dir("s1")
+        dg.add_pending(d, [{"line": "Pending: rollout plan agreed", "path": doc, "t": __import__("time").time(),
+                            "tries": 1}])
+
+        def fake(convo, lines, **k):
+            self.calls += 1
+            raise judge.JudgeOverBudget("HTTP 403: Key limit exceeded (daily limit)")
+        judge.judge = fake
+        data = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": "s1", "tool_use_id": "t1",
+                "cwd": repo, "transcript_path": self.tp, "tool_input": {"command": "true"}}
+        for _ in range(5):
+            with self.assertRaises(judge.JudgeOverBudget):
+                dg.bash_post(data)
+        self.assertEqual([e["tries"] for e in dg.load(d, "pending.json", [])], [1])
+
+    def test_backup_not_asked(self):
+        asked = []
+
+        def fake(convo, lines, model=None, **k):
+            asked.append(model)
+            raise judge.JudgeOverBudget("HTTP 403: Key limit exceeded")
+        judge.judge = fake
+        dg.BACKUP_MODEL = "b/backup"
+        with self.assertRaises(judge.JudgeOverBudget):
+            dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
+        self.assertEqual(asked, [dg.MODEL])  # same key: the backup would be refused too
 
 
 class Backup(CostLog):

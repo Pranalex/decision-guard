@@ -1,6 +1,6 @@
 {
   "name": "decision-guard",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Stops AI agents from writing their own proposals into your docs as if you had decided them",
   "author": {
     "name": "EcossAIah",

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.4
+
+Cheaper: in our own use, about two thirds of the spending was on lines already judged or on scratch files.
+
+- A line judged OK is not sent again in the same session, in any file, until the user says or answers something new. Before, a doc rewritten by later commands, or copied to another folder, was paid for every time.
+- Temp folders (`/tmp`, the system temp folder, Claude's scratchpads) are no longer judged: they hold working files. A temp setting pointing at the home folder is ignored. Text copied from them into a watched doc is still judged there. `DECISION_GUARD_JUDGE_TEMP=1` brings back the old behaviour.
+- The key's spending limit or credit running out (HTTP 402 or 403 saying so) now pauses all calls for 10 minutes instead of retrying on every tool call, skips the backup model (same key), and no longer uses up waiting lines' tries, so they are checked once the limit resets instead of being given up on.
+
 ## 0.2.3
 
 - Added a backup decision model (`backup_model` setting, default `typesafe/jev-1.13`). It is asked only when the main model is busy (rate limited), down or unreachable, never when the main model refused the content. Type `none` to turn it off.

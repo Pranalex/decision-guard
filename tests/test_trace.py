@@ -9,6 +9,7 @@ Run: python3 tests/test_trace.py
 import datetime, json, os, shutil, subprocess, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+os.environ.setdefault("DECISION_GUARD_JUDGE_TEMP", "1")  # test repos live in temp folders
 sys.path.insert(0, os.environ.get("DG_GUARDS") or os.path.join(HERE, "..", "guards"))
 import decision_guard as dg  # noqa: E402
 

@@ -56,7 +56,7 @@ def settings(state):
     hook = {"type": "command", "command": f'DECISION_GUARD_ENV_FILE="{ENV_FILE}" /usr/bin/python3 "{GUARD}"',
             "timeout": 90}
     return json.dumps({
-        "env": {"DECISION_GUARD_STATE": state, "DECISION_GUARD_DEBUG": "1"},
+        "env": {"DECISION_GUARD_STATE": state, "DECISION_GUARD_DEBUG": "1", "DECISION_GUARD_JUDGE_TEMP": "1"},
         "hooks": {
             "PreToolUse": [*RTK, {"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash", "hooks": [hook]}],
             "PostToolUse": [{"matcher": "Bash", "hooks": [hook]}],

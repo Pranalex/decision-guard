@@ -32,6 +32,9 @@ BUSY_CODES = (429, 502, 503, 504)
 # of one stamp file per model, shared across hooks and sessions.
 BUSY_FILE = None
 BUSY_SECONDS = 30
+# The key's spending limit reached (HTTP 402, or 403 "limit"): no call for any model for BUDGET_SECONDS, shared the
+# same way. The limit resets on its own; lines waiting for a check keep their tries meanwhile.
+BUDGET_SECONDS = 600
 # Room kept for the backup model when the main one fails: it gets at least this share of the time limit.
 BACKUP_SHARE, BACKUP_MAX_SECONDS = 0.5, 20
 
@@ -50,14 +53,18 @@ class JudgeBusy(JudgeUnavailable):
     try at judging it: lines waiting for a check keep their tries."""
 
 
+class JudgeOverBudget(JudgeBusy):
+    """The OpenRouter key's spending limit is reached: every model on this key is refused until it resets."""
+
+
 def busy_path(model):
     return f"{BUSY_FILE}-{re.sub(r'[^A-Za-z0-9._-]', '_', model or '')}" if BUSY_FILE else None
 
 
-def busy_recently(model):
+def busy_recently(model, seconds=BUSY_SECONDS):
     try:
         p = busy_path(model)
-        return bool(p) and 0 <= time.time() - os.path.getmtime(p) < BUSY_SECONDS  # never "for good"
+        return bool(p) and 0 <= time.time() - os.path.getmtime(p) < seconds  # never "for good"
     except OSError:
         return False
 
@@ -70,6 +77,15 @@ def mark_busy(model):
                 pass
         except OSError:
             pass
+
+
+def over_budget(code, msg):
+    """The key's spending limit or credit ran out (wait for the reset), not a reply about this one request's size
+    ("requires more credits, or fewer max_tokens")."""
+    m = msg.lower()
+    if code not in (402, 403) or "max_tokens" in m or "fewer" in m:
+        return False
+    return "limit" in m or (code == 402 and "insufficient" in m)
 
 
 def redact(text):
@@ -115,6 +131,8 @@ def post(body, timeout=120):
     body = {**body, "provider": {"data_collection": "deny"}}
     req = urllib.request.Request(ENDPOINT, json.dumps(body).encode(),
                                  {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    if busy_recently(":budget", BUDGET_SECONDS):
+        raise JudgeOverBudget(f"the key's spending limit was reached under {BUDGET_SECONDS}s ago; not retried yet")
     if busy_recently(body.get("model")):
         raise JudgeBusy(f"{body.get('model')} was busy (rate limited) under {BUSY_SECONDS}s ago; not retried yet")
     deadline, waits = time.time() + timeout, list(RETRY_WAITS)
@@ -126,6 +144,9 @@ def post(body, timeout=120):
             msg = f"HTTP {e.code}: {e.read()[:200].decode(errors='ignore')}"
             if e.code in (400, 413, 422):  # the request itself (our content) was refused
                 raise ContentRejected(msg)
+            if over_budget(e.code, msg):
+                mark_busy(":budget")
+                raise JudgeOverBudget(msg)
             if e.code in BUSY_CODES:
                 asked = (e.headers.get("Retry-After") or "") if e.headers else ""
                 asked = int(asked) if asked.isdigit() else 0
@@ -191,6 +212,8 @@ def judge_any(conversation, lines, model=DEFAULT_MODEL, backup=None, batched=Tru
     room = min(BACKUP_MAX_SECONDS, timeout * BACKUP_SHARE)
     try:
         return judge(conversation, lines, model=model, batched=batched, timeout=timeout - room) + (model,)
+    except JudgeOverBudget:
+        raise  # same key: the backup is refused too
     except JudgeUnavailable as e:
         if str(e).startswith("no OpenRouter API key"):
             raise  # the backup has no key either

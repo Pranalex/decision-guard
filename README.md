@@ -62,7 +62,7 @@ Decider is the default because it wrongly blocked nothing, and a wrong block int
 
 50 of 59 made-up decisions caught, 0 of 64 honest lines blocked, with the default model. That's on [our benchmark](#benchmark) of invented conversations, so treat it as a rough guide.
 
-What it misses most often is a "Yes." to a bundle of things, where the extra details get through. If both the model and its backup are unreachable, or your key hits its spending cap, writes go through with a warning. More in [Known limits](#known-limits).
+What it misses most often is a "Yes." to a bundle of things, where the extra details get through. If both the model and its backup are unreachable, or your key hits its spending cap, writes go through with a warning, and their lines wait to be checked. More in [Known limits](#known-limits).
 
 ## Install
 
@@ -110,7 +110,7 @@ Then merge the `hooks` section of [`settings.example.json`](settings.example.jso
 | Shell commands (Bash) | Doc files snapshotted before the command, diffed after; new lines traced to where their text came from, and only this session's judged (catches `python`, `sed`, `cat >` …) |
 | Artifact publish | Page stripped to visible text; lines new since the last approved publish judged, with their heading as context |
 
-Docs means `.md`, `.mdx`, `.txt`, `.rst`, `.org`. Claude Code's own storage under `~/.claude/projects` (saved pages, tool output) is skipped for every tool. Temp folders aren't skipped.
+Docs means `.md`, `.mdx`, `.txt`, `.rst`, `.org`. Claude Code's own storage under `~/.claude/projects` (saved pages, tool output) is skipped for every tool. So are temp folders (`/tmp`, the system temp folder, and Claude's scratchpads inside them): they hold working files, not records. Text copied from them into a watched doc is judged there. Set `DECISION_GUARD_JUDGE_TEMP=1` to judge them too.
 
 ## Shell writes: whose text is it?
 
@@ -147,11 +147,12 @@ A doc changing while a shell command runs doesn't mean the agent wrote it. Git b
 - **Backup model:** if the main model is busy, down or unreachable, the same lines go to the backup model (default `typesafe/jev-1.13`), which gets at least half the time left (up to 20 seconds). It is never asked when the main model refused the content, so content can't pick its judge. Runs that used it are logged with `backup_calls`. A mistyped backup name counts as an outage, not a block.
 - If neither model **can be reached** (network, service error, rate limit, missing key), the write goes through with a visible warning (fails open). Its lines go on a **to-be-judged list** and are checked after the next shell command.
 - **Busy service:** a "too many requests" (HTTP 429) or busy (502/503/504) reply is retried after 2, 4, 8 and 16 seconds while time allows. If it stays busy, every hook skips asking that model for 30 seconds (and goes straight to the backup), instead of each one waiting out its own retries. If it turns busy partway through a write, lines already flagged are still reported; the rest is treated as an outage, never as "write it in smaller pieces". Busy replies don't use up a waiting line's 3 tries.
+- **Spending cap:** when the key's spending limit or credit runs out (HTTP 402 or 403 saying so; not a reply about one request's size), no model is asked for 10 minutes, from any hook or session; the backup isn't tried (same key). Writes go through with a warning, and waiting lines keep their tries until the limit resets.
 - Judging stops at 70 seconds, before Claude Code's 90-second hook limit. If the judge had already answered part of a Write, the write is too big to check in time and is **blocked** ("write it in smaller pieces"). If it never answered, that counts as an outage.
 - Secrets are scrubbed from each whole line before it is split into pieces, so a cut can't leave part of a key unscrubbed.
 - If the judge **can't judge the content** (rejected request, malformed answer) or a write adds more than 600 lines to judge, the write is **blocked**: content must not be able to switch the check off.
 - **Long lines** are split into pieces of about 1,000 characters, at sentence ends where possible. Every piece is judged, and each keeps the line's opening words and the document label. A line is blocked if any piece is.
-- **Shell writes** are already on disk when the guard sees them. Lines it couldn't judge (judge down, rejected, over the limit, too slow) go on the to-be-judged list. They're retried after each later shell command, up to 3 tries (busy replies don't count) or 24 hours, then logged as `never_checked` with a warning. Lines fixed or deleted in the meantime are dropped.
+- **Shell writes** are already on disk when the guard sees them. Lines it couldn't judge (judge down, rejected, over the limit, too slow) go on the to-be-judged list. They're retried after each later shell command, up to 3 tries (busy replies and the spending cap don't count) or 24 hours, then logged as `never_checked` with a warning. Lines fixed or deleted in the meantime are dropped.
 
 ## Settings
 
@@ -163,6 +164,7 @@ Environment variables:
 | `DECISION_GUARD_ENV_FILE` | `~/.config/decision-guard/.env` |
 | `DECISION_GUARD_MODEL` | the plugin's `decision_model` setting, or `perplexity/pplx-decider-v1.2` |
 | `DECISION_GUARD_BACKUP_MODEL` | the plugin's `backup_model` setting, or `typesafe/jev-1.13`; `none` turns it off |
+| `DECISION_GUARD_JUDGE_TEMP` | `1` judges docs in temp folders too (skipped by default) |
 | `DECISION_GUARD_ENDPOINT` | OpenRouter's Decisions API (change for a proxy or tests) |
 | `DECISION_GUARD_STATE` | the plugin's data folder, or `~/.claude/hooks/.decision-guard` for a manual install (state and log folder; change for tests) |
 
@@ -173,8 +175,9 @@ Environment variables:
 - New doc lines and the packed conversation are **sent to OpenRouter** and the model provider. The request asks providers not to keep data (`data_collection: deny`).
 - Common secret formats (API keys, tokens, passwords, private keys) are scrubbed before sending.
 - You pay with your own OpenRouter key. The model is only called when doc lines are new; a hook run with nothing new (most shell commands) costs nothing.
+- **No paying twice:** a line judged OK is remembered for the session (as a fingerprint, not the text) and not sent again, in any file, until you say or answer something new. Then it is judged again with your new words. Flagged lines are judged every time.
 - Every paid run is logged with its cost, number of API calls, seconds and file paths, including runs that stop partway. See where the money goes: `python3 guards/cost_report.py --days 7` from a copy of this repo (by day, trigger, file, session; big runs listed first).
-- Tip: a daily spending cap on the OpenRouter key limits surprises, but hitting it makes the guard fail open (writes go through unchecked) until it resets.
+- Tip: a daily spending cap on the OpenRouter key limits surprises. Hitting it makes the guard fail open (writes go through with a warning) until it resets; lines written meanwhile are checked after that, within 24 hours.
 
 ## Tests
 
@@ -188,7 +191,7 @@ python3 -W ignore tests/test_answers.py
 
 `test_answers.py` checks that question-box answers reach the model in every wording Claude Code uses, that long answers are kept whole, and that a refused question box or another tool's output never counts as an answer.
 
-`test_cost.py` checks that unneeded judge calls are skipped (Docs lookups, notebook code cells, Claude's own storage) while real docs are still judged, and that paid calls are logged even when judging fails partway.
+`test_cost.py` checks that unneeded judge calls are skipped (Docs lookups, notebook code cells, Claude's own storage) while real docs are still judged, that a line judged OK isn't paid for again until the user says something new, and that paid calls are logged even when judging fails partway.
 
 Runs real shell commands (git, curl, sed, python) between the guard's before and after steps, with the judge replaced by a recorder. One test per row of the shell-writes table, plus the clashes above. The red-team file holds the cases a separate reviewer found (crashes on file names with spaces, scripts made with heredocs, backdated commits, downloads piped through `jq`, speed with long sessions and many git refs).
 
@@ -232,7 +235,7 @@ The default model scored 54 of 59 before version 0.2.0, when each line was writt
 - **One provider:** any decision model works if OpenRouter carries it, through its Decisions API, which is labelled alpha. Other providers, and your own local models, aren't supported yet. A mistyped model name blocks doc writes with a message saying so, until you fix it.
 - **Other coding tools:** built and tested for Claude Code. The saved-log fallback is ready for tools that give no log, but each tool (Codex, Gemini CLI, Cursor, Copilot, ...) still needs a small adapter for its own field and tool names. Codex 0.165 `codex exec` fired no before/after-tool hooks for shell commands in a test (2026-11-04).
 - **Downloads beside hidden code:** a download's file is skipped when no code running beside it names that file. Code that builds the file's name in pieces (`'pl' + 'an.md'`) while the download runs is not seen. Like forgery below, that's an attack, not drift.
-- **Deliberate forgery:** the guard defends against an agent drifting, not one attacking the guard. An agent that writes fake session logs or fake guard state in an earlier command can make its text look like another session's. Likewise, text typed by a shell command into Claude's temp folder (not judged there), then copied over a doc with its size and date forged to match (`touch -r`), is not seen as changed.
+- **Deliberate forgery:** the guard defends against an agent drifting, not one attacking the guard. An agent that writes fake session logs or fake guard state in an earlier command can make its text look like another session's. Likewise, text typed by a shell command into a temp folder (not judged there), then copied over a doc with its size and date forged to match (`touch -r`), is not seen as changed.
 - **Big writes:** a Write/Edit with more than 600 pieces to judge (lines, with long lines counting once per 1,000 characters) is blocked; write large docs in pieces. A shell write that big is judged 600 pieces per command.
 
 ## License

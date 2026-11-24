@@ -10,11 +10,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import judge as j  # noqa: E402
 
 
-def http_error(code, retry_after=None):
+def http_error(code, retry_after=None, body=b'{"error":"x"}'):
     h = email.message.Message()
     if retry_after is not None:
         h["Retry-After"] = str(retry_after)
-    return urllib.error.HTTPError("https://example.invalid", code, "x", h, io.BytesIO(b'{"error":"x"}'))
+    return urllib.error.HTTPError("https://example.invalid", code, "x", h, io.BytesIO(body))
 
 
 class Reply(io.BytesIO):
@@ -113,6 +113,33 @@ class Retry(unittest.TestCase):
             j.mark_busy("main/model")
             self.assertTrue(j.busy_recently("main/model"))
             self.assertFalse(j.busy_recently("backup/model"))
+
+    def test_spending_limit_stops_every_model_for_a_while(self):
+        limit = b'{"error":{"message":"Key limit exceeded (daily limit)","code":403}}'
+        for code, body in ((403, limit), (402, b'{"error":{"message":"Insufficient credits"}}')):
+            with mock.patch.object(j, "BUSY_FILE", os.path.join(self.tmp, f"busy{code}")):
+                out, tries, waits = self.run_post([http_error(code, body=body), ok()])
+                self.assertIsInstance(out, j.JudgeOverBudget, code)
+                self.assertEqual((tries, waits), (1, []))  # not retried
+                out2, tries2, _ = self.run_post([ok()])  # any hook, any model: no call while the stamp is fresh
+                self.assertIsInstance(out2, j.JudgeOverBudget)
+                self.assertEqual(tries2, 0)
+                os.utime(j.busy_path(":budget"), (0, 0))  # the quiet period is over: ask again
+                out3, tries3, _ = self.run_post([ok()])
+                self.assertEqual((out3, tries3), ({"answers": {}}, 1))
+
+    def test_other_403_is_an_outage_not_the_limit(self):
+        with mock.patch.object(j, "BUSY_FILE", os.path.join(self.tmp, "busy")):
+            out, tries, _ = self.run_post([http_error(403, body=b'{"error":{"message":"Forbidden"}}'), ok()])
+            self.assertIsInstance(out, j.JudgeUnavailable)
+            self.assertNotIsInstance(out, j.JudgeBusy)
+
+    def test_reply_about_one_request_is_not_the_limit(self):
+        body = b'{"error":{"message":"This request requires more credits, or fewer max_tokens"}}'
+        with mock.patch.object(j, "BUSY_FILE", os.path.join(self.tmp, "busy")):
+            out, _, _ = self.run_post([http_error(402, body=body), ok()])
+            self.assertNotIsInstance(out, j.JudgeBusy)
+            self.assertFalse(os.path.exists(j.busy_path(":budget")))  # other calls are not paused
 
     def setUp(self):
         import tempfile

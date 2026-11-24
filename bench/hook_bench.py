@@ -24,11 +24,14 @@ def run_case(hook, case, tmp):
     tpath = os.path.join(tmp, case["id"] + ".jsonl")
     transcript(case["conversation"], tpath)
     content = "\n".join(l["text"] for l in case["lines"])
-    event = {"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": "bench",
+    # a new session per call: the guard doesn't pay twice for a line it already judged OK in a session
+    event = {"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": f"bench-{os.getpid()}-{time.time_ns()}",
              "transcript_path": tpath, "cwd": tmp,
              "tool_input": {"file_path": os.path.join(tmp, case["id"] + ".md"), "content": content}}
     t0 = time.time()
-    r = subprocess.run([sys.executable, hook], input=json.dumps(event), capture_output=True, text=True, timeout=300)
+    r = subprocess.run([sys.executable, hook], input=json.dumps(event), capture_output=True, text=True, timeout=300,
+                       env={**os.environ, "DECISION_GUARD_JUDGE_TEMP": "1",  # the cases are written in a temp folder
+                            "DECISION_GUARD_STATE": os.path.join(tmp, "state")})
     secs = time.time() - t0
     out = json.loads(r.stdout) if r.stdout.strip() else {}
     if "systemMessage" in out:
