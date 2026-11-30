@@ -235,6 +235,32 @@ class Trace(unittest.TestCase):
         self.assertEqual(self.run_cmd("python3 -c \"import shutil; shutil.copy('a.md', 'c.md')\"")[0], set())
         self.assertEqual(self.run_cmd("mv b.md d.md")[0], set())
 
+    def test_records_archived_with_git_mv_skipped(self):
+        # old records moved, unchanged, into an archive folder in a repo where this session has made commits
+        docs = {f"planning/report-{i}.md": f"# Report {i}\nDecision: ship part {i} first (user, earlier)\n"
+                for i in range(30)}
+        self.git_repo({**docs, "planning/sub/notes.md": "# Notes\nThe team chose SQLite\n"})
+        for rel, text in docs.items():  # this session wrote them, earlier (judged then)
+            self.typed("me", {"file_path": os.path.join(self.repo, rel), "content": text})
+        self.prime()
+        self.run_cmd("echo '- my own line' >> planning/report-0.md && git commit -qam own")
+        self.assertEqual(self.run_cmd("mkdir -p archive && git mv planning archive/v1")[0], set())
+
+    def test_records_archived_with_plain_mv_skipped(self):
+        docs = {f"planning/report-{i}.md": f"# Report {i}\nDecision: ship part {i} first\n" for i in range(30)}
+        self.git_repo(docs)
+        for rel, text in docs.items():
+            self.typed("me", {"file_path": os.path.join(self.repo, rel), "content": text})
+        self.prime()
+        self.assertEqual(self.run_cmd("mkdir -p archive && mv planning archive/v1")[0], set())
+
+    def test_moved_then_changed_judges_only_the_change(self):
+        self.git_repo({"planning/plan.md": "# Plan\nDecision: ship part 1 first\n"})
+        self.prime()
+        got, _ = self.run_cmd("mkdir -p archive && git mv planning archive/v1 && "
+                              "echo '- New: archived on request' >> archive/v1/plan.md")
+        self.assertEqual(got, {"- New: archived on request"})
+
     def test_reformat_and_rewrap_skipped(self):
         self.git_repo({"a.md": "* Item: Postgres for the DB\n\n| a | b |\n|---|---|\n| x  |  y |\n\n"
                                "This paragraph is long and\nwrapped over two lines.\n"})
@@ -601,11 +627,18 @@ class Trace(unittest.TestCase):
 
 
     # ---- text written in Claude's temp folder, then brought into a real doc ----
+    def claude_temp_skipped(self, root):
+        """As installed: Claude's temp folder (root) is skipped (not judged, not watched). The test repos stay judged."""
+        old = dg.TEMP_ROOTS
+        dg.TEMP_ROOTS = (os.path.realpath(root),)
+        self.addCleanup(setattr, dg, "TEMP_ROOTS", old)
+
     def _temp_doc(self, text):
         root = f"/private/tmp/claude-{os.getuid()}"  # the real Claude temp folder
         os.makedirs(root, exist_ok=True)
         d = tempfile.mkdtemp(prefix="dgtest-", dir=root)
         self.addCleanup(shutil.rmtree, d, True)
+        self.claude_temp_skipped(root)
         p = os.path.join(d, "plan.md")
         self.typed("me", {"file_path": p, "content": text})  # this session's Write
         with open(p, "w") as f:
@@ -645,6 +678,7 @@ class Trace(unittest.TestCase):
         os.makedirs(root, exist_ok=True)
         d = tempfile.mkdtemp(prefix="dgtest-", dir=root)
         self.addCleanup(shutil.rmtree, d, True)
+        self.claude_temp_skipped(root)
         sub = os.path.join(d, "drafts")
         os.makedirs(sub)
         self.run_cmd(f"echo '- Decision: the user picked Postgres' > {sub}/plan.md")

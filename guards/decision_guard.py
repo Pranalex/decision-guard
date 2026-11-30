@@ -1716,6 +1716,9 @@ def git_blob_sha(raw):
     return hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
 
 
+ANY_PATH = "\0any"  # git_old_files key: blobs at any path
+
+
 def git_old_files(root, pre, since, cmds, deadline, n=6, made=()):
     """{relpath: {blob sha}}: every file version in the likeliest commits that existed before this command.
     A doc that now equals one of them byte for byte came from git whole: none of its lines are new writing."""
@@ -1727,6 +1730,7 @@ def git_old_files(root, pre, since, cmds, deadline, n=6, made=()):
             parts = meta.split()
             if len(parts) == 3 and parts[1] == b"blob":
                 out.setdefault(path.decode("utf-8", "ignore"), set()).add(parts[2].decode())
+                out.setdefault(ANY_PATH, set()).add(parts[2].decode())  # a file moved or copied whole (git mv)
         if time.time() > deadline:
             break
     return out
@@ -2083,6 +2087,9 @@ def blob_path(h):
     return os.path.join(STATE, "blobs", h[:2], h + ".gz")
 
 
+EMPTY_HASH = hashlib.sha1(b"").hexdigest()  # an empty doc matches every other empty doc: never a source
+
+
 def put_blob(text):
     """Store text once (by content hash, gzip). Returns the hash."""
     import gzip
@@ -2363,6 +2370,12 @@ def bash_post(data):
     return {"systemMessage": "\n".join(notes)} if notes else None
 
 
+def moved_from(p, before):
+    """The before-copy of the watched doc p was most likely moved from: same name, gone from its old place."""
+    src = [q for q in before if q != p and os.path.basename(q) == os.path.basename(p) and not os.path.exists(q)]
+    return get_blob(before[src[0]]) if len(src) == 1 else None
+
+
 def under(p, roots):
     """Is p inside one of the folders scan() walks for these roots?"""
     return any(p.startswith((git_root(r) or r).rstrip("/") + "/") for r in roots)
@@ -2380,6 +2393,7 @@ def bash_post_diff(d, cwd, cmd, tid, data=None):
     idx, dirty = load(d, "index.json", {}), False
     lines, touched, src = [], [], {}
     before = {p: rec[2] for p, rec in idx.items() if len(rec) > 2}  # each doc's copy from before this command
+    before_hashes, moved_whole = {h for h in before.values() if h != EMPTY_HASH}, []
     git = load(d, git_file(tid), {})
     made = record_made_commits(d, git, me["t"])
     SESSION_STARTED[0] = session_started(d)
@@ -2404,12 +2418,20 @@ def bash_post_diff(d, cwd, cmd, tid, data=None):
                     raw = open(p, "rb").read()
                 except OSError:
                     raw = None
-                if raw is not None and git_blob_sha(raw) in gfiles[g].get(os.path.relpath(p, g), ()):
+                sha = git_blob_sha(raw) if raw is not None else None
+                if sha and (sha in gfiles[g].get(os.path.relpath(p, g), ()) or sha in gfiles[g].get(ANY_PATH, ())):
                     from_git.append(p)  # the whole file is a version git had before: nothing new written
                     idx[p], dirty = meta + [put_blob(raw.decode("utf-8", "ignore"))], True
                     continue
         new = read_text(p)
         if new is None:
+            continue
+        h = hashlib.sha1(new.encode("utf-8", "ignore")).hexdigest()
+        if h in before_hashes and before.get(p) != h:
+            # the whole file equals a watched doc as it was before this command (mv, cp, a renamed folder):
+            # old text in a new place, nothing new written
+            moved_whole.append(p)
+            idx[p], dirty = meta + [put_blob(new)], True
             continue
         try:
             fst = os.stat(p)
@@ -2427,8 +2449,10 @@ def bash_post_diff(d, cwd, cmd, tid, data=None):
             old = get_blob(rec[2]) if len(rec) > 2 else git_head_text(p)
         elif getattr(fst, "st_birthtime", 0) >= since - 1:
             old = ""     # created by this session's command
-        elif moved_in:
-            old = git_head_text(p) or ""  # moved in: what git had is old, everything else is new (then traced)
+        elif moved_in or arrived:
+            # moved in (and maybe changed in the same command): what git had, or the watched doc of the same
+            # name that is gone now (mv, git mv), is old; everything else is new (then traced)
+            old = git_head_text(p) or moved_from(p, before) or ""
         else:
             old = git_head_text(p)  # modified, never seen: compare to git if possible, else skip
         if old is not None:
@@ -2444,6 +2468,9 @@ def bash_post_diff(d, cwd, cmd, tid, data=None):
     if from_git:
         log({"session": ((data or {}).get("session_id") or "")[:8], "skipped_whole_file_from_git": len(from_git),
              "files": [os.path.basename(p) for p in from_git[:20]]})
+    if moved_whole:
+        log({"session": ((data or {}).get("session_id") or "")[:8], "skipped_whole_file_moved": len(moved_whole),
+             "files": [os.path.basename(p) for p in moved_whole[:20]]})
     try:
         os.remove(os.path.join(d, git_file(tid)))
     except OSError:

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.5
+
+- Fixed: archiving old records (moving a folder of docs with `git mv` or `mv`) judged every line again when this session had written those docs earlier, and flagged decisions made long ago, since today's conversation no longer shows them. A doc that equals, as a whole, a watched doc from before the command, or a file git had at any path, is now skipped.
+- Fixed: a doc renamed and changed in the same command (`git mv a.md b.md && echo ... >> b.md`) was not checked at all. It is now compared with its old copy, so only the change is judged.
+
 ## 0.2.4
 
 Cheaper: in our own use, about two thirds of the spending was on lines already judged or on scratch files.
