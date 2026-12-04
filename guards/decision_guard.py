@@ -435,6 +435,19 @@ def artifact_pre(data):
 
 # ---------- judging ----------
 
+# A line that is only a "when this file changed" field and a date or time (front matter, a record tool's own stamp)
+# says nothing anyone could have decided. Other dated fields ("Launch: 2026-12-10", "Date: ...") are still judged.
+_STAMP = re.compile(
+    r"^[\s>*_`#|-]*(?:last[ _-]?)?(?:updated|created|modified|generated|saved|edited|timestamp)(?:[ _-]?(?:at|on))?"
+    r"[*_`]*\s*[:=][*_`]*\s*[*_`\"']*"
+    r"(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?:Z|[+-]\d{2}:?\d{2}| ?[A-Z]{2,4})?|\d{9,13})"
+    r"[*_`\"']*[\s|]*$", re.I)
+
+
+def is_stamp(ln):
+    return bool(_STAMP.match(STATUS_SUFFIX.sub("", ln)))
+
+
 def pieces(ln):
     """A line longer than LINE_CHARS is split into pieces, at sentence ends where possible, so every
     character is judged. Each piece keeps the document label, and later pieces keep the line's opening
@@ -504,7 +517,7 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
     leftover=None (writes not made yet): more than MAX_LINES pieces is refused; running out of time fails open.
     leftover=a list (shell writes, already on disk): lines past the limit or the deadline are added to it unjudged.
     files: the doc paths these lines come from (cost log only)."""
-    lines = list(dict.fromkeys(lines))
+    lines = [ln for ln in dict.fromkeys(lines) if not is_stamp(ln)]
     if not lines:
         return [], 0.0
     convo = conversation(transcript_path)

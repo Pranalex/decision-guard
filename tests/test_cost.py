@@ -153,6 +153,19 @@ class CostLog(unittest.TestCase):
         r = self.logged()[-1]
         self.assertEqual((r["calls"], round(r["cost"], 4), r["files"], r["lines"]), (2, 0.02, ["/a/plan.md"], 45))
 
+    def test_time_stamp_fields_not_sent(self):
+        sent = []
+
+        def fake(convo, lines, **k):
+            sent.extend(lines)
+            return [("OK", 0.1)] * len(lines), 0.01
+        judge.judge = fake
+        stamps = ["updated: 2026-12-04T19:39", "- **Last updated:** 2026-12-04", "created: 2026-11-30 10:00 UTC"]
+        judged = ["Launch: 2026-12-10", "Date: 2026-12-04", "updated: 2026-12-04, the team picked Postgres"]
+        dg.find_rot(self.tp, stamps + judged, "bash: notes.md")
+        self.assertEqual(sent, judged)
+        self.assertEqual(dg.find_rot(self.tp, stamps, "Write"), ([], 0.0))  # nothing left: no call at all
+
     def test_cost_logged_even_when_judging_fails_partway(self):
         def fake(convo, lines, **k):
             self.calls += 1
