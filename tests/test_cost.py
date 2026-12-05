@@ -124,37 +124,31 @@ class Skips(unittest.TestCase):
 
 
 class Shortened(unittest.TestCase):
-    """Shortening a line (cutting its end, leaving words out) says nothing new; dropping a hedge does."""
+    """A line cut from a line the same change removed is noted with its original; nothing is dropped here."""
     OLD = ("- [Threads](threads.md) - settled 10-15, updated 10-26: Thread then Session then Branch; topics global; "
-           "threads span repos\n- [Filters](filters.md) - user picked 2026-10-25: filters on the deep tree plus 9 fixes\n"
-           "- [Cache](cache.md) - proposal: maybe Redis or SQLite for the cache\n"
-           "- [Auth](auth.md) - not decided: whether to ship OAuth in v1\n"
-           "- [DB](db.md) - should we use Postgres for the main store?\n- [Queue](q.md) - unconfirmed: Kafka for events\n")
+           "threads span repos\n- [Cache](cache.md) - proposal: maybe Redis or SQLite for the cache\n")
 
-    def edit(self, new):
-        return dg.lines_for_tool("Edit", {"file_path": "/nonexistent/memory/MEMORY.md", "old_string": self.OLD,
-                                          "new_string": new})[1]
+    def setUp(self):
+        dg.SHORTENED.clear()
 
-    def test_shortened_lines_not_judged(self):
+    def test_cut_lines_noted_with_their_original(self):
         new = ("- [Threads](threads.md) - settled 10-15, updated 10-26: Thread then Session then Branch; topics global\n"
-               "- [Filters](filters.md) - user picked 2026-10-25: filters on deep tree + 9 fixes\n")
-        self.assertEqual(self.edit(new), [])
-        self.assertEqual(dg.new_lines_shell(new, self.OLD), [])
+               "- [Cache](cache.md) - Redis for the cache\n")
+        got = dg.lines_for_tool("Edit", {"file_path": "/nonexistent/memory/MEMORY.md", "old_string": self.OLD,
+                                         "new_string": new})[1]
+        self.assertEqual(got, new.splitlines())  # still judged unless the model says they say the same
+        self.assertEqual(dg.SHORTENED[dg.fkey(new.splitlines()[1])], self.OLD.splitlines()[1])
+        dg.SHORTENED.clear()
+        self.assertEqual(dg.new_lines_shell(new, self.OLD), new.splitlines())
+        self.assertEqual(len(dg.SHORTENED), 2)
 
-    def test_dropped_hedge_or_question_is_judged(self):
-        new = ["- [Cache](cache.md) - Redis for the cache", "- [Auth](auth.md) - decided: ship OAuth in v1",
-               "- [DB](db.md) - use Postgres for the main store", "- [Queue](q.md) - Kafka for events"]
-        self.assertEqual(self.edit("\n".join(new)), new)
-        self.assertEqual(dg.new_lines_shell("\n".join(new), self.OLD), new)
-
-    def test_new_words_are_judged(self):
-        new = "- [Filters](filters.md) - user picked 2026-10-25: filters on the deep tree plus 12 fixes"
-        self.assertEqual(self.edit(new), [new])
+    def test_new_words_not_noted(self):
+        dg.new_lines_shell("- [Cache](cache.md) - Valkey for the cache\n", self.OLD)
+        self.assertEqual(dg.SHORTENED, {})
 
     def test_line_kept_elsewhere_is_no_source(self):
-        # the long line is still in the doc: a short copy is a new line (it may be a new claim made from it)
-        new = self.OLD + "Decision: Redis for the cache\n"
-        self.assertEqual(dg.new_lines_shell(new, self.OLD), ["Decision: Redis for the cache"])
+        dg.new_lines_shell(self.OLD + "Redis for the cache\n", self.OLD)
+        self.assertEqual(dg.SHORTENED, {})
 
 
 class CostLog(unittest.TestCase):
@@ -288,6 +282,48 @@ class Remembered(CostLog):
         dg.OK_FILE[0] = os.path.join(self.tmp, "other-session-ok.txt")
         dg.find_rot(self.tp, ["Storage: Postgres"], "Write")
         self.assertEqual(self.calls, 2)
+
+
+class CompareShortened(CostLog):
+    """The model compares a cut line with its original: same -> through; claims more or no answer -> usual check."""
+
+    def setUp(self):
+        super().setUp()
+        dg.SHORTENED.clear()
+        self.real_compare, self.judged = judge.compare, []
+
+        def fake(convo, lines, **k):
+            self.judged.extend(lines)
+            return [("OK", 0.1)] * len(lines), 0.01
+        judge.judge = fake
+
+    def tearDown(self):
+        judge.compare = self.real_compare
+        dg.SHORTENED.clear()
+        super().tearDown()
+
+    def test_same_goes_through_claims_more_is_judged(self):
+        dg.SHORTENED.update({dg.fkey("Redis for the cache"): "maybe Redis or SQLite for the cache",
+                             dg.fkey("Postgres 16 chosen"): "Postgres 16 chosen by the user"})
+        judge.compare = lambda pairs, **k: ([0.9 if p[0].startswith("Redis") else 0.1 for p in pairs], 0.001)
+        dg.find_rot(self.tp, ["Redis for the cache", "Postgres 16 chosen", "Queue: Kafka"], "Edit")
+        self.assertEqual(self.judged, ["Redis for the cache", "Queue: Kafka"])
+        self.assertEqual(self.logged()[-2]["same"], 1)
+
+    def test_no_answer_means_judged(self):
+        dg.SHORTENED[dg.fkey("Redis for the cache")] = "maybe Redis or SQLite for the cache"
+
+        def down(pairs, **k):
+            raise judge.JudgeUnavailable("network down")
+        judge.compare = down
+        dg.find_rot(self.tp, ["Redis for the cache"], "Edit")
+        self.assertEqual(self.judged, ["Redis for the cache"])
+
+    def test_all_same_no_judge_call(self):
+        dg.SHORTENED[dg.fkey("Postgres 16 chosen")] = "Postgres 16 chosen by the user"
+        judge.compare = lambda pairs, **k: ([0.1] * len(pairs), 0.001)
+        self.assertEqual(dg.find_rot(self.tp, ["Postgres 16 chosen"], "Edit"), ([], 0.001))
+        self.assertEqual(self.judged, [])
 
 
 class Busy(CostLog):

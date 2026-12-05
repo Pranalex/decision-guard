@@ -233,6 +233,30 @@ def judge_any(conversation, lines, model=DEFAULT_MODEL, backup=None, batched=Tru
         raise
 
 
+COMPARE = ("short_lines[\"{k}\"] was made by deleting words from original_lines[\"{k}\"]. Does the short line claim "
+           "anything the original did not? Answer yes if deleting the words removed a limit, condition, exception, "
+           "scope or time frame (only, for tests, unless, until, for now, in v1, if, except), a hedge or open status "
+           "(maybe, proposal, pending, not decided, a question), a negation, or an alternative (A or B narrowed to "
+           "A), or if the short line now sounds more settled, more certain, broader or different in meaning. Answer "
+           "no only if it says the same thing with less detail, fewer examples or less explanation.")
+
+
+def compare(pairs, model=DEFAULT_MODEL, timeout=60):
+    """For (short line, original line) pairs: does the short line claim more than the original? Returns
+    (list of p(yes), cost). One request for all pairs."""
+    pairs = [(redact(a), redact(b)) for a, b in pairs]
+    qs = {f"s{i}_adds": {"type": "choice", "criteria": YN, "instructions": COMPARE.format(k=f"s{i}")}
+          for i in range(len(pairs))}
+    state = {"original_lines": {f"s{i}": b for i, (_, b) in enumerate(pairs)},
+             "short_lines": {f"s{i}": a for i, (a, _) in enumerate(pairs)}}
+    r = post({"model": model, "state": state, "questions": qs}, timeout=timeout)
+    answers = r.get("answers") if isinstance(r, dict) else None
+    if not isinstance(answers, dict) or any(k not in answers for k in qs):
+        raise ContentRejected("judge answer missing or incomplete")
+    return ([((answers[f"s{i}_adds"].get("probabilities") or {}).get("yes", 1)) for i in range(len(pairs))],
+            (r.get("usage") or {}).get("cost") or 0)
+
+
 def judge(conversation, lines, model=DEFAULT_MODEL, batched=True, timeout=120):
     """Judge many lines. batched=True sends all lines in one request (state billed once).
     Returns (list of (verdict, p_block), cost_usd)."""

@@ -232,53 +232,38 @@ def new_lines(text, old=""):
     return not_shortened(out, old, text) if old and out else out
 
 
-# Words whose removal can turn an open or conditional line into a settled one: a shortened line that drops any
-# of them is judged. Conservative on purpose: a word wrongly listed only means the line is judged.
-HEDGE_WORDS = frozenset("""
-not no never none without nor or vs versus either neither but except unless if until when whether
-maybe perhaps possibly probably likely might may could would should can
-proposal proposals proposed propose proposes proposing draft drafts open idea ideas option options optional
-alternative alternatives candidate candidates pending tbd tba todo wip tentative tentatively provisional
-suggest suggests suggested suggestion suggestions recommend recommends recommended recommendation recommendations
-consider considers considered considering exploring explore explored evaluate evaluating trial pilot experiment
-question questions asked ask asks unclear unknown unsure undecided unapproved unconfirmed unresolved
-rejected reject rejects dropped drop cancelled canceled deferred defer postponed paused hold blocked
-superseded replaced instead retired deprecated old previous previously earlier formerly was were later eventually
-agent assistant claude ai want wants wanted prefer prefers preferred hope plan planned planning
-""".split())
 _WORD = re.compile(r"[a-z0-9]+(?:['’][a-z]+)?")
+SHORTENED = {}  # fkey(new line) -> the line it was cut from (this hook run): find_rot asks the model to compare
 
 
 def _words(s):
     return _WORD.findall(fkey(s).lower())
 
 
-def _shortened_from(new_w, old_w):
-    """new_w is old_w with words left out (same order), and none of the left-out words hedges the line."""
+def _cut_from(new_w, old_w):
+    """new_w is old_w with words left out, same order."""
     if len(new_w) >= len(old_w):
         return False
-    j, dropped = 0, []
+    j = 0
     for w in old_w:
         if j < len(new_w) and w == new_w[j]:
             j += 1
-        else:
-            dropped.append(w)
-    return j == len(new_w) and not any(w in HEDGE_WORDS or w.startswith("un") for w in dropped)
+    return j == len(new_w)
 
 
 def not_shortened(lines, old, new):
-    """Drop lines that only shorten a line this change removed (cut its end, left words out): nothing new is said.
-    A line that leaves out a hedge (not, proposal, maybe, or, ...) or a question mark is still judged."""
+    """Lines that only shorten a line this change removed (its end cut, words left out) are noted in SHORTENED with
+    that old line. They are still judged: find_rot first asks the model whether the short line drops a limit or a
+    hedge or sounds more settled; only if it doesn't is the line let through without the usual check."""
     new_keys = {fkey(l) for l in new.splitlines()}
-    gone = [(_words(l), "?" in l) for l in old.splitlines() if l.strip() and fkey(l) not in new_keys]
-    if not gone:
-        return lines
-    out = []
-    for ln in lines:
-        w = _words(ln)
-        if len(w) < 3 or not any(_shortened_from(w, ow) and (q <= ("?" in ln)) for ow, q in gone):
-            out.append(ln)
-    return out
+    gone = [(_words(l), l.strip()) for l in old.splitlines() if l.strip() and fkey(l) not in new_keys]
+    if gone:
+        for ln in lines:
+            w = _words(ln)
+            src = [o for ow, o in gone if len(w) >= 3 and _cut_from(w, ow)]
+            if src:
+                SHORTENED[fkey(ln)] = src[0]
+    return lines
 
 
 STATUS_RE = re.compile(r"^[\s>*_#-]*status[\s*_]*:[\s*_]*(.+?)[\s*_]*$", re.I)
@@ -561,6 +546,33 @@ def remember_ok(mark, lines):
         pass
 
 
+SAME_BELOW = 0.5  # p(the short line claims more) under this: it says what its original said
+
+
+def same_when_shortened(lines, mark, where, files, transcript_path):
+    """Lines cut from a line the same change removed: the model compares each with its original. One that only
+    says less is let through (and remembered as OK); one that drops a limit or hedge, or sounds more settled, is
+    judged like any new line. If the comparison can't run, all of them are judged. Returns (lines left, cost)."""
+    short = [ln for ln in lines if fkey(ln) in SHORTENED]
+    if not short:
+        return lines, 0.0
+    t0, same, cost, err = time.time(), [], 0.0, None
+    try:
+        ps, cost = judge.compare([(STATUS_SUFFIX.sub("", ln), SHORTENED[fkey(ln)]) for ln in short], model=MODEL,
+                                 timeout=min(20, HOOK_T0 + HOOK_SECONDS - time.time() - JUDGE_SECONDS / 2))
+        same = [ln for ln, p in zip(short, ps) if p < SAME_BELOW]
+    except (judge.JudgeUnavailable, judge.ContentRejected) as e:
+        err = str(e)[:120]
+    log({"session": os.path.basename(transcript_path)[:8], "where": where, "shortened": len(short),
+         "same": len(same), "cost": cost, "calls": 1 if err is None else 0, "secs": round(time.time() - t0, 1),
+         "files": list(dict.fromkeys(files or []))[:10], **({"failed": err} if err else {})})
+    if same:
+        remember_ok(mark, same)
+        drop = set(same)
+        lines = [ln for ln in lines if ln not in drop]
+    return lines, cost
+
+
 def find_rot(transcript_path, lines, where="", leftover=None, files=None):
     """Judge lines; a line is rot if any of its pieces is judged BLOCK. Returns (rot, cost).
     leftover=None (writes not made yet): more than MAX_LINES pieces is refused; running out of time fails open.
@@ -581,6 +593,9 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
             log({"session": os.path.basename(transcript_path)[:8], "where": where, "already_ok": len(again),
                  "files": list(dict.fromkeys(files or []))[:10]})
             return [], 0.0
+    lines, ccost = same_when_shortened(lines, mark, where, files, transcript_path)
+    if not lines:
+        return [], ccost
     # scrub secrets from the whole line BEFORE splitting: a cut through a key would leave unscrubbable fragments
     items = [(i, pc) for i, ln in enumerate(lines) for pc in pieces(judge.redact(ln))]
     done = len(lines)  # lines before this index get fully judged
@@ -642,7 +657,7 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
             remember_ok(mark, [ln for i, ln in enumerate(lines[:judged]) if i not in flagged])
     if leftover is not None:
         leftover += lines[done:]
-    return rot, cost
+    return rot, cost + ccost
 
 
 def explain(where, rot):
