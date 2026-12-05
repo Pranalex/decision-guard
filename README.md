@@ -133,6 +133,7 @@ A doc changing while a shell command runs doesn't mean the agent wrote it. Git b
 - **Decoded text counts.** Output of a decoder (`base64 -d`, `xxd -r`, `gunzip`, ...) or of anything fed this session's text through a pipe or heredoc, redirected into a doc, is judged.
 - **Labels travel with the text.** A line copied from a doc labelled `Status: Agent proposal` into a doc without that label is judged.
 - **Time stamps aren't decisions.** A line that is only a "when this file changed" field and a date or time (`updated: 2026-12-04T19:39`, `created: ...`, `last modified: ...`) isn't sent. Other dated lines (`Launch: 2026-12-10`) are.
+- **Shortening isn't writing.** A line that only shortens a line the same change removed (its end cut, words left out, same order) isn't sent. If a left-out word could hedge the line (`not`, `or`, `maybe`, `proposal`, `pending`, `should`, ...) or a question mark goes, it is.
 - **Reformatting isn't writing.** Bullet style, bold, heading level, table padding and re-wrapping a paragraph don't count as new. Any changed word does, so stripping a `Proposal:` label is judged.
 - **Commits made during the command don't count as history,** whatever date they carry (checked by which branches could reach them before the command). `sed ... && git commit` is still judged. Fetched commits (`git pull`) count.
 - **Words handed to a tool count.** A project script or generator run with this session's words (`adr new "Use Postgres"`) has its new lines in that doc judged.

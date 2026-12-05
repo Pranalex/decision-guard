@@ -229,6 +229,55 @@ def new_lines(text, old=""):
         if len(s) < 4 or s in old_set or s.startswith("```") or set(s) <= set("|-: "):
             continue
         out.append(s)
+    return not_shortened(out, old, text) if old and out else out
+
+
+# Words whose removal can turn an open or conditional line into a settled one: a shortened line that drops any
+# of them is judged. Conservative on purpose: a word wrongly listed only means the line is judged.
+HEDGE_WORDS = frozenset("""
+not no never none without nor or vs versus either neither but except unless if until when whether
+maybe perhaps possibly probably likely might may could would should can
+proposal proposals proposed propose proposes proposing draft drafts open idea ideas option options optional
+alternative alternatives candidate candidates pending tbd tba todo wip tentative tentatively provisional
+suggest suggests suggested suggestion suggestions recommend recommends recommended recommendation recommendations
+consider considers considered considering exploring explore explored evaluate evaluating trial pilot experiment
+question questions asked ask asks unclear unknown unsure undecided unapproved unconfirmed unresolved
+rejected reject rejects dropped drop cancelled canceled deferred defer postponed paused hold blocked
+superseded replaced instead retired deprecated old previous previously earlier formerly was were later eventually
+agent assistant claude ai want wants wanted prefer prefers preferred hope plan planned planning
+""".split())
+_WORD = re.compile(r"[a-z0-9]+(?:['’][a-z]+)?")
+
+
+def _words(s):
+    return _WORD.findall(fkey(s).lower())
+
+
+def _shortened_from(new_w, old_w):
+    """new_w is old_w with words left out (same order), and none of the left-out words hedges the line."""
+    if len(new_w) >= len(old_w):
+        return False
+    j, dropped = 0, []
+    for w in old_w:
+        if j < len(new_w) and w == new_w[j]:
+            j += 1
+        else:
+            dropped.append(w)
+    return j == len(new_w) and not any(w in HEDGE_WORDS or w.startswith("un") for w in dropped)
+
+
+def not_shortened(lines, old, new):
+    """Drop lines that only shorten a line this change removed (cut its end, left words out): nothing new is said.
+    A line that leaves out a hedge (not, proposal, maybe, or, ...) or a question mark is still judged."""
+    new_keys = {fkey(l) for l in new.splitlines()}
+    gone = [(_words(l), "?" in l) for l in old.splitlines() if l.strip() and fkey(l) not in new_keys]
+    if not gone:
+        return lines
+    out = []
+    for ln in lines:
+        w = _words(ln)
+        if len(w) < 3 or not any(_shortened_from(w, ow) and (q <= ("?" in ln)) for ow, q in gone):
+            out.append(ln)
     return out
 
 
@@ -1031,7 +1080,7 @@ def new_lines_shell(new, old):
             s = l.strip()
             if new_lines(s) and fkey(s) not in old_keys:  # new_lines(s): the usual filters (short, ```, |--|)
                 out.append(s)
-    return out
+    return not_shortened(out, old, new) if old and out else out
 
 
 def line_keys(ln):

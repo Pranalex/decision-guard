@@ -3,6 +3,7 @@
 ## 0.2.5
 
 - Fixed: archiving old records (moving a folder of docs with `git mv` or `mv`) judged every line again when this session had written those docs earlier, and flagged decisions made long ago, since today's conversation no longer shows them. A doc that equals, as a whole, a watched doc from before the command, or a file git had at any path, is now skipped.
+- Fixed: shortening existing lines (for example, trimming a memory index that is near its size limit) was blocked, because each shortened line was judged as new, and old decisions aren't in today's conversation. A line that only leaves words out of a line the same change removed is no longer sent, unless a left-out word could hedge it (`not`, `or`, `maybe`, `proposal`, ...) or a question mark goes.
 - Fixed: a record tool's own time stamp (`updated: 2026-12-04T19:39`) was judged, and could be flagged. Lines that are only a "when this file changed" field (`updated`, `created`, `modified`, `generated`, `saved`, `edited`, `timestamp`) and a date or time are no longer sent. Other dated lines still are.
 - Fixed: a doc renamed and changed in the same command (`git mv a.md b.md && echo ... >> b.md`) was not checked at all. It is now compared with its old copy, so only the change is judged.
 
