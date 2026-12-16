@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Fixed: in long sessions the question boxes, with the text of each option, were left out of what the judge saw: the user's older messages filled the space first. Ticked answers arrived as bare labels ("Line 3"), so lines the user had just ticked were still blocked, and so were answers to earlier questions. An answer is now always kept together with its question box.
+
 ## 0.3.1
 
 - Fixed: the agent's own text, and doc names shown to the judge, could still pose as the user's words when a line started after a rare line-break character (such as U+2028) instead of a plain line break. Every line-break character is now treated as one.

@@ -90,6 +90,34 @@ class Answers(unittest.TestCase):
         self.assertIn("One door for everything", c)
         self.assertIn("First map in 10 s", c)  # options not ticked are shown too
 
+    def test_offered_options_kept_when_many_user_messages_came_before(self):
+        # a long session (2026-12-16): older USER messages filled the budget first, so every asked turn was left
+        # out and the judge saw only ticked labels ("Line 3"), never the line each label stood for
+        notes = [{"type": "user", "message": {"role": "user", "content": f"Note {n}: " + "y" * 2900}} for n in range(30)]
+        old = [f"Earlier line {k} about the doors " + "w" * 150 for k in range(4)]
+        opts = [f"- Short wording (agent's): line {k} about the doors " + "z" * 150 for k in range(12)]
+        c = self.convo(notes[:22] + [ask_multi("t0", "Earlier: which?", old),
+                                    result("t0", 'User has answered your questions: "Earlier: which?"="Line 2"')]
+                       + notes[22:] + [ask_multi("t1", "Which are yours?", opts),
+                                      result("t1", 'User has answered your questions: "Which are yours?"="Line 1, Line 2"')])
+        for o in opts + old:
+            self.assertIn(o, c)
+        self.assertIn("Note 29", c)  # the newest messages are still there
+        self.assertNotIn("Note 0:", c)  # the oldest gave way
+        self.assertLessEqual(len(c), dg.CONTEXT_CHARS)
+        out = c.split("\n")  # no answer is shown without its box right before it
+        for k, ln in enumerate(out):
+            if ln.startswith("USER (answered a question):"):
+                self.assertTrue(any(x.startswith("ASSISTANT (asked):") for x in out[max(0, k - 30):k]), ln[:60])
+
+    def test_answer_known_only_by_wording_keeps_its_box(self):
+        notes = [{"type": "user", "message": {"role": "user", "content": f"Note {n}: " + "y" * 2900}} for n in range(30)]
+        opts = [f"Line text {k} about the doors " + "z" * 150 for k in range(6)]
+        c = self.convo(notes + [ask_multi("t1", "Which are yours?", opts),
+                                result("t9", 'User has answered your questions: "Which are yours?"="Line 1"')])
+        for o in opts:
+            self.assertIn(o, c)
+
     def test_offered_options_kept_whole_when_packed(self):
         filler = [{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "x" * 1400}]}}] * 60
         opts = [f"Option text number {i} " + "y" * 150 for i in range(16)]  # longer than PAIR_CHARS

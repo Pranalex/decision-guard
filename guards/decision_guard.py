@@ -155,7 +155,8 @@ def _asked(inp):
 
 def conversation(transcript_path):
     """USER/ASSISTANT turns, newest kept, within CONTEXT_CHARS. Question-dialog answers count as USER."""
-    turns, asks = [], set()  # ids of question-box calls: their results are the user's answers
+    turns, asks = [], {}  # question-box call id -> index of its asked turn (None: nothing to show)
+    pairs = {}  # index of an answer -> index of the asked turn it answers: _pack keeps them together
     try:
         for raw in open(transcript_path, encoding="utf-8", errors="ignore"):
             try:
@@ -173,7 +174,14 @@ def conversation(transcript_path):
                             r = _text(b.get("content")) if not isinstance(b.get("content"), str) else b["content"]
                             # known by the call it answers (Claude Code words it differently over time:
                             # "The user answered: ...", "Your questions have been answered: ..."), else by wording
-                            if (b.get("tool_use_id") in asks and not b.get("is_error")) or _ANSWERED.match(r):
+                            tid = b.get("tool_use_id")
+                            if (tid in asks and not b.get("is_error")) or _ANSWERED.match(r):
+                                j = asks.get(tid)
+                                if j is None and tid not in asks:  # matched by wording only: the latest box
+                                    j = next((k for k in reversed(range(len(turns)))
+                                              if turns[k][0] == "ASSISTANT (asked)" and k not in pairs.values()), None)
+                                if j is not None:
+                                    pairs[len(turns)] = j
                                 turns.append(("USER (answered a question)", r[:ANSWER_CHARS]))
                 t = _strip_reminders(_text(content))
                 if t and not t.startswith("<local-command") and not t.startswith("<command-"):
@@ -184,32 +192,33 @@ def conversation(transcript_path):
                     turns.append(("ASSISTANT", _agent_text(t)[:1500]))
                 for b in content if isinstance(content, list) else []:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
-                        asks.add(b.get("id"))
                         q = _asked(b.get("input"))
+                        asks[b.get("id")] = len(turns) if q else None
                         if q:  # every option offered, so ticked labels like "Line 3" can be read against their text
                             turns.append(("ASSISTANT (asked)", _agent_text(q)[:ANSWER_CHARS]))
     except OSError:
         return ""
-    return pack(turns)
+    return pack(turns, pairs=pairs)
 
 
 PAIR_CHARS = 600  # the agent message just before a user message, shortened: what a bare "Yes." answered
 
 
-def pack(turns, budget=CONTEXT_CHARS):
+def pack(turns, budget=CONTEXT_CHARS, pairs=None):
     """Like _pack, but never over budget: gap markers add up when many short messages are kept."""
     limit = budget
     for _ in range(4):
-        out = _pack(turns, limit)
+        out = _pack(turns, limit, pairs)
         if len(out) <= budget:
             return out
         limit -= len(out) - budget + 500
     return out[-budget:]
 
 
-def _pack(turns, budget):
+def _pack(turns, budget, pairs=None):
     """Fit the conversation into the budget, most decision-relevant first:
-    1. every USER message (newest first) - short, and where decisions live;
+    1. every USER message (newest first) - short, and where decisions live. An answer to a question box comes
+       with the box (pairs: answer index -> asked index): a ticked label means nothing without its option text;
     2. a shortened copy of the agent message each one answered (what a bare "Yes." referred to);
     3. the most recent messages in full.
     Output keeps the original order and marks left-out stretches, so the judge knows there is a gap."""
@@ -227,6 +236,11 @@ def _pack(turns, budget):
 
     users = [i for i in reversed(range(len(turns))) if turns[i][0].startswith("USER")]
     for i in users:
+        j = (pairs or {}).get(i)
+        if j is not None and j not in keep:  # the box and its answer go in together, or neither does
+            if used + len(turns[j][0]) + 3 + len(turns[j][1]) + len(turns[i][0]) + 3 + len(turns[i][1]) > budget:
+                break
+            take(j, turns[j][1])
         if not take(i, turns[i][1]):
             break
     for i in users:
