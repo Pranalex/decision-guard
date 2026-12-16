@@ -567,6 +567,116 @@ def remember_ok(mark, lines):
         pass
 
 
+# ---------- decision record ----------
+# Lines the user clearly decided are saved per repo, inside the git folder (shared by all worktrees). Only the
+# guard writes the file: its sha1 is stored in STATE, and a file that no longer matches is set aside, never trusted.
+
+RECORD_SUBDIR = "decision-guard"
+RECORD_FILE = "decisions.jsonl"
+RECORD_HASHES = "record-hashes.json"  # in STATE: {record folder: sha1 of the file the guard last wrote}
+RECORD_MAX = 5000
+CLEAR_USER_SAID = 0.9  # p(the user said it) from this up: the line goes in the record
+
+
+def _git_text(folder, args):
+    out = git_out(folder, args)
+    return out.decode("utf-8", "replace").strip() if out else ""
+
+
+def record_dir(doc_path):
+    """<git common dir>/decision-guard (absolute), or None outside git."""
+    folder = os.path.dirname(os.path.abspath(doc_path))
+    while folder and not os.path.isdir(folder) and folder != os.path.dirname(folder):
+        folder = os.path.dirname(folder)  # a new doc's folder may not exist yet
+    common = _git_text(folder, ["rev-parse", "--git-common-dir"])
+    if not common:
+        return None
+    return os.path.join(os.path.realpath(os.path.join(folder, common)), RECORD_SUBDIR)
+
+
+def record_entry(line, doc_path, session, p_user):
+    doc = os.path.abspath(doc_path)
+    folder = os.path.dirname(doc)
+    while folder and not os.path.isdir(folder) and folder != os.path.dirname(folder):
+        folder = os.path.dirname(folder)
+    top = _git_text(folder, ["rev-parse", "--show-toplevel"])
+    top = os.path.realpath(top) if top else (git_root(folder) or "")
+    branch = _git_text(top, ["rev-parse", "--abbrev-ref", "HEAD"]) if top else ""
+    rel = os.path.relpath(os.path.join(os.path.realpath(folder), os.path.basename(doc)), top) if top else doc
+    return {"key": fkey(line), "line": line, "rel": rel, "worktree": top, "branch": branch,
+            "session": (session or "")[:8], "t": time.strftime("%Y-%m-%dT%H:%M:%S"), "p": p_user}
+
+
+def _record_hashes():
+    try:
+        with open(os.path.join(STATE, RECORD_HASHES)) as f:
+            h = json.load(f)
+        return h if isinstance(h, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _record_store_hash(rdir, sha):
+    """Set (or, with None, remove) the stored sha1 of one record. Several repos share this file: lock it."""
+    os.makedirs(STATE, exist_ok=True)
+    with locked(STATE):
+        h = _record_hashes()
+        if sha is None:
+            h.pop(rdir, None)
+        else:
+            h[rdir] = sha
+        tmp = os.path.join(STATE, f"{RECORD_HASHES}.{os.getpid()}.tmp")
+        with open(tmp, "w") as f:
+            json.dump(h, f)
+        os.replace(tmp, os.path.join(STATE, RECORD_HASHES))
+
+
+def _record_read(rdir):
+    """Entries of the file if it is the one the guard wrote, else []. Caller holds locked(rdir)."""
+    path = os.path.join(rdir, RECORD_FILE)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    if hashlib.sha1(raw).hexdigest() != _record_hashes().get(rdir):
+        try:
+            os.replace(path, f"{path}.set-aside-{time.strftime('%Y%m%d-%H%M%S')}")
+        except OSError:
+            pass
+        _record_store_hash(rdir, None)
+        log({"record_set_aside": rdir})
+        return []
+    out = []
+    for ln in raw.decode("utf-8", "replace").splitlines():
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def record_load(rdir):
+    if not os.path.isfile(os.path.join(rdir, RECORD_FILE)):
+        return []
+    with locked(rdir):  # the same lock record_save holds while it replaces the file and its stored sha1
+        return _record_read(rdir)
+
+
+def record_save(rdir, entries):
+    os.makedirs(rdir, exist_ok=True)
+    with locked(rdir):
+        kept = (_record_read(rdir) + list(entries))[-RECORD_MAX:]
+        data = "".join(json.dumps(e) + "\n" for e in kept).encode()
+        tmp = os.path.join(rdir, f"{RECORD_FILE}.{os.getpid()}.tmp")
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(rdir, RECORD_FILE))
+        _record_store_hash(rdir, hashlib.sha1(data).hexdigest())
+
+
 SAME_BELOW = 0.5  # p(the short line claims more) under this: it says what its original said
 
 

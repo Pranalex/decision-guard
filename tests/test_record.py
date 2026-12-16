@@ -4,12 +4,13 @@
 The judge call is replaced by a fake, so nothing is sent anywhere.
 Run: python3 tests/test_record.py
 """
-import os, sys, unittest
+import glob, multiprocessing, os, shutil, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("DECISION_GUARD_JUDGE_TEMP", "1")  # test repos live in temp folders
 sys.path.insert(0, os.path.join(HERE, "..", "guards"))
 import judge  # noqa: E402
+import decision_guard as dg  # noqa: E402
 
 
 def answers(claim, labeled, user_said, block):
@@ -56,6 +57,90 @@ class JudgeDetail(unittest.TestCase):
         finally:
             judge.judge = real
         self.assertEqual(calls, [("main", True), ("bak", True)])
+
+
+def save_many(state, rd, doc, n):
+    """Child process: save 50 entries one at a time."""
+    dg.STATE = state
+    for i in range(50):
+        dg.record_save(rd, [dg.record_entry(f"Decision {n}-{i}", doc, "s", .95)])
+
+
+def git(*args, cwd):
+    subprocess.run(["git"] + list(args), cwd=cwd, check=True, capture_output=True)
+
+
+class RecordStorage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.old_state = dg.STATE
+        dg.STATE = os.path.join(self.tmp, "state")
+        self.repo = os.path.join(self.tmp, "repo")
+        self.plain_dir = os.path.join(self.tmp, "plain")
+        os.makedirs(os.path.join(self.repo, "docs"))
+        os.makedirs(self.plain_dir)
+        git("init", "-b", "main", cwd=self.repo)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "start", cwd=self.repo)
+
+    def tearDown(self):
+        dg.STATE = self.old_state
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def doc(self, rel):
+        return os.path.join(self.repo, rel)
+
+    def add_worktree(self, name):
+        wt = os.path.join(self.tmp, name)
+        git("worktree", "add", "-b", name, wt, cwd=self.repo)
+        os.makedirs(os.path.join(wt, "docs"), exist_ok=True)
+        return wt
+
+    def saved_record(self, lines):
+        rd = dg.record_dir(self.doc("docs/plan.md"))
+        dg.record_save(rd, [dg.record_entry(x, self.doc("docs/plan.md"), "abcdef123456", .95) for x in lines])
+        return rd
+
+    def test_worktrees_share_one_record(self):
+        wt = self.add_worktree("feature")
+        self.assertEqual(dg.record_dir(self.doc("docs/plan.md")), dg.record_dir(os.path.join(wt, "docs/plan.md")))
+        self.assertEqual(dg.record_dir(self.doc("docs/plan.md")), os.path.join(self.repo, ".git", "decision-guard"))
+
+    def test_no_record_outside_git(self):
+        self.assertIsNone(dg.record_dir(os.path.join(self.plain_dir, "notes.md")))
+
+    def test_saved_entry_has_tags(self):
+        rd = dg.record_dir(self.doc("docs/plan.md"))
+        dg.record_save(rd, [dg.record_entry("One door for everything", self.doc("docs/plan.md"), "abcdef123456", .95)])
+        e = dg.record_load(rd)[0]
+        self.assertEqual((e["rel"], e["branch"], e["session"], e["key"]),
+                         ("docs/plan.md", "main", "abcdef12", "One door for everything"))
+        self.assertEqual(e["worktree"], self.repo)
+
+    def test_record_changed_outside_guard_is_set_aside(self):
+        rd = self.saved_record(["One door for everything"])
+        with open(os.path.join(rd, "decisions.jsonl"), "a") as f:
+            f.write('{"key": "Two doors", "line": "Two doors"}\n')
+        self.assertEqual(dg.record_load(rd), [])
+        self.assertTrue(glob.glob(os.path.join(rd, "decisions.jsonl.set-aside-*")))
+        self.assertNotIn(rd, dg._record_hashes())
+
+    def test_parallel_saves_keep_every_entry(self):
+        rd = dg.record_dir(self.doc("docs/plan.md"))
+        procs = [multiprocessing.Process(target=save_many, args=(dg.STATE, rd, self.doc("docs/plan.md"), n))
+                 for n in range(2)]
+        [p.start() for p in procs]
+        [p.join() for p in procs]
+        self.assertEqual(len(dg.record_load(rd)), 100)
+
+    def test_record_keeps_newest(self):
+        rd = dg.record_dir(self.doc("docs/plan.md"))
+        base = dg.record_entry("x", self.doc("docs/plan.md"), "s", .95)  # one entry, copied (git is slow)
+        dg.record_save(rd, [dict(base, key=f"Decision {i}", line=f"Decision {i}") for i in range(dg.RECORD_MAX + 10)])
+        kept = dg.record_load(rd)
+        self.assertEqual((len(kept), kept[0]["line"]), (dg.RECORD_MAX, "Decision 10"))
+
+    def test_missing_record_is_empty(self):
+        self.assertEqual(dg.record_load(dg.record_dir(self.doc("docs/plan.md"))), [])
 
 
 if __name__ == "__main__":
