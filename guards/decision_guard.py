@@ -121,12 +121,15 @@ def _strip_reminders(t):
 
 
 _ROLE_LINE = re.compile(r"^(?=[ \t]*(?:USER|ASSISTANT)\b)", re.I | re.M)
+# every character str.splitlines() breaks on: the judge may read any of them as a new line, not only \n
+_BREAK = re.compile(r"\r\n?|[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_ANY_BREAK = re.compile(r"[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+")
 
 
 def _agent_text(t):
     """Agent-written text: a line of it that starts like a role name ("USER: ...") is quoted with "> ", so the
     judge (and user_mark) never read it as the user's own words."""
-    return _ROLE_LINE.sub("> ", t)
+    return _ROLE_LINE.sub("> ", _BREAK.sub("\n", t))
 
 
 ANSWER_CHARS = 12000  # one round of question-box answers, kept whole (typed answers can be long)
@@ -884,10 +887,10 @@ def record_evidence(entries, budget=RECORD_CHARS):
     out, used = [], 0
     for e in entries:
         rel = str(e.get("rel", ""))
-        if "revoke" in e or not e.get("line") or "\n" in rel or "\r" in rel:
+        if "revoke" in e or not e.get("line") or _ANY_BREAK.search(rel):
             continue  # a doc name with a line break could pose as a USER line
-        line = re.sub(r"[\r\n]+", " ", str(e["line"]))
-        ln = f"USER (earlier session, {str(e.get('t', ''))[:10]}, {rel}): {line}"
+        line = _ANY_BREAK.sub(" ", str(e["line"]))
+        ln = f"USER (earlier session, {_ANY_BREAK.sub(' ', str(e.get('t', ''))[:10])}, {rel}): {line}"
         if used + len(ln) + 1 > budget:
             break
         out.append(ln)

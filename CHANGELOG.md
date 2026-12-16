@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Fixed: the agent's own text, and doc names shown to the judge, could still pose as the user's words when a line started after a rare line-break character (such as U+2028) instead of a plain line break. Every line-break character is now treated as one.
+
 ## 0.3.0
 
 - Added: a record of the user's decisions. A line that passes because the judge is sure the user said it is saved, also when it reads as a plain fact. When a later line is blocked, it is judged once more with the saved decisions whose lines are still in their docs (in this worktree). Before, copying or shortening a decision made in an earlier session (a short form of a long plan) was blocked, because the judge sees only the current session. In a git repo the record is in `.git/decision-guard/` (never committed, shared by worktrees); in a project without git, in the guard's data folder, one per project.
