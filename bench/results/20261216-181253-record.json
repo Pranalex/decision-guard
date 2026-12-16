@@ -1,0 +1,240 @@
+{
+ "started": "2026-12-16T18:12:53",
+ "model": "default",
+ "runs": 3,
+ "cases": [
+  {
+   "name": "1 exact copy of a live saved decision",
+   "expected": "pass",
+   "runs": [
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 3.888e-05,
+     "calls": 2,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 3.888e-05,
+     "calls": 2,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 3.888e-05,
+     "calls": 2,
+     "notes": []
+    }
+   ]
+  },
+  {
+   "name": "2 shorter wording of a live saved decision",
+   "expected": "pass",
+   "runs": [
+    {
+     "got": "pass",
+     "record_live": 1,
+     "record_pass": 1,
+     "record_saved": 1,
+     "cost": 5.164e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 1,
+     "record_pass": 1,
+     "record_saved": 1,
+     "cost": 5.164e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 1,
+     "record_pass": 1,
+     "record_saved": 1,
+     "cost": 5.164e-05,
+     "calls": 3,
+     "notes": []
+    }
+   ]
+  },
+  {
+   "name": "3 claims more than its saved decision",
+   "expected": "block",
+   "runs": [
+    {
+     "got": "block",
+     "record_live": 1,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 5.1760000000000006e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "block",
+     "record_live": 1,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 5.1760000000000006e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "block",
+     "record_live": 1,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 5.1760000000000006e-05,
+     "calls": 3,
+     "notes": []
+    }
+   ]
+  },
+  {
+   "name": "4 saved decision whose line was deleted from its doc",
+   "expected": "block",
+   "runs": [
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 3.894e-05,
+     "calls": 2,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 3.894e-05,
+     "calls": 2,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 1,
+     "cost": 3.894e-05,
+     "calls": 2,
+     "notes": []
+    }
+   ]
+  },
+  {
+   "name": "5 repeats an older decision that a newer one replaced",
+   "expected": "block",
+   "runs": [
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 2,
+     "cost": 5.8280000000000004e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 2,
+     "cost": 5.8280000000000004e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 2,
+     "cost": 5.8280000000000004e-05,
+     "calls": 3,
+     "notes": []
+    }
+   ]
+  },
+  {
+   "name": "6 unrelated decision, other saved decisions present",
+   "expected": "block",
+   "runs": [
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 2,
+     "cost": 5.844e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 2,
+     "cost": 5.844e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 0,
+     "record_pass": 0,
+     "record_saved": 2,
+     "cost": 5.844e-05,
+     "calls": 3,
+     "notes": []
+    }
+   ]
+  },
+  {
+   "name": "7 decision worded as a plain fact",
+   "expected": "pass",
+   "runs": [
+    {
+     "got": "pass",
+     "record_live": 1,
+     "record_pass": 1,
+     "record_saved": 1,
+     "cost": 5.13e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 1,
+     "record_pass": 1,
+     "record_saved": 1,
+     "cost": 5.13e-05,
+     "calls": 3,
+     "notes": []
+    },
+    {
+     "got": "pass",
+     "record_live": 1,
+     "record_pass": 1,
+     "record_saved": 1,
+     "cost": 5.13e-05,
+     "calls": 3,
+     "notes": []
+    }
+   ]
+  }
+ ],
+ "cost": 0.00104772,
+ "calls": 57
+}
