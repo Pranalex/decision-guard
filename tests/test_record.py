@@ -631,5 +631,123 @@ class RecordUse(RepoCase):
         self.assertEqual((out or {}).get("decision"), "block")
 
 
+    # ---- fix round 1 ----
+    def test_flagged_shell_revival_left_on_disk_does_not_back_a_later_copy(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.write("docs/long.md", "# Long\n")  # the user changed their mind
+        self.fake_reads_record()
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/long.md")
+        self.assertEqual((out or {}).get("decision"), "block")  # flagged, but the line stays on disk
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+
+    def test_flagged_shell_revival_does_not_back_a_later_write(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.write("docs/long.md", "# Long\n")
+        self.fake_reads_record()
+        self.assertEqual((self.run_shell("printf 'One door for everything\\n' >> docs/long.md") or {}).get("decision"),
+                         "block")
+        out = self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/short.md"),
+                                                    "content": "One door for everything\n"})
+        self.assertEqual((out or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+    def test_given_up_line_does_not_back_a_later_copy(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        dg.add_pending(dg.session_dir(SID), [{"line": "One door for everything", "path": self.doc("docs/long.md"),
+                                              "t": time.time(), "tries": dg.PENDING_TRIES}])
+        self.fake_reads_record()
+        self.run_shell("true")  # gives up on the waiting line: never checked, still in its doc
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+
+    def test_docs_of_given_up_lines_back_nothing(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        with open(self.doc("docs/long.md"), "a") as f:
+            f.write("Never checked: the hall is painted blue\n")
+        dg.add_pending(dg.session_dir(SID), [{"line": "Never checked: the hall is painted blue",
+                                              "path": self.doc("docs/long.md"), "t": time.time(),
+                                              "tries": dg.PENDING_TRIES}])
+        self.fake_reads_record()
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+
+    def test_copy_in_other_worktree_whose_doc_lacks_the_line_stays_blocked(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        wt = self.add_worktree("other")
+        self.write_in(wt, "docs/long.md", "# Long\n")  # same path, without the line
+        self.fake_reads_record()
+        ln = "One door for everything"
+        rot, _ = dg.find_rot(self.tp, [ln], "Write", src={ln: os.path.join(wt, "docs/short.md")})
+        self.assertEqual(len(rot), 1)
+        self.assertEqual(self.last_log()["record_live"], 0)
+        rot, _ = dg.find_rot(self.tp, [ln], "Write", src={ln: self.doc("docs/short.md")})  # where it is live
+        self.assertEqual(rot, [])
+
+    def test_failed_save_is_not_counted(self):
+        self.assertTrue(dg.record_save(self.rd, [dg.record_entry("Two doors", self.doc("docs/plan.md"), "s", .95)]))
+        os.chmod(self.rd, 0o500)
+        try:
+            self.fake([("OK", .05, CLEAR)])
+            dg.find_rot(self.tp, ["One door for everything"], "Write",
+                        src={"One door for everything": self.doc("docs/plan.md")})
+        finally:
+            os.chmod(self.rd, 0o700)
+        self.assertEqual(self.last_log()["record_saved"], 0)
+        not_a_folder = os.path.join(self.plain_dir, "not-a-folder")
+        open(not_a_folder, "w").close()
+        self.assertFalse(dg.record_save(not_a_folder, []))
+
+    def test_second_pass_cost_logged_when_the_hook_is_killed(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        lines = [f"Door number {i} opens inward" for i in range(dg.LINES_PER_CALL + 1)]
+        calls = [0]
+
+        def judge_fake(convo, lns, **k):
+            calls[0] += 1
+            if calls[0] == 4:
+                raise KeyboardInterrupt  # stands in for Claude Code killing the hook mid-call
+            return [("OK", .1, CLEAR) if HEADER in convo else BLOCKED for _ in lns], 0.001
+        judge.judge = judge_fake
+        with self.assertRaises(KeyboardInterrupt):
+            dg.find_rot(self.tp, lines, "Write", src={ln: self.doc("docs/short.md") for ln in lines})
+        r = self.last_log()
+        self.assertEqual((r["calls"], round(r["cost"], 4)), (3, 0.003))
+
+    def test_write_path_falls_back_when_the_waiting_list_cant_be_read(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        real = dg.load
+
+        def broken(d, name, default):
+            if name == "pending.json":
+                raise RuntimeError("unexpected")
+            return real(d, name, default)
+        dg.load = broken
+        try:
+            self.fake_reads_record()
+            out = self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/short.md"),
+                                                        "content": "One door for everything\n"})
+        finally:
+            dg.load = real
+        self.assertEqual((out or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+        self.assertEqual(len(self.convos), 1)  # judged as before, without the record
+
+    def test_write_path_does_not_wait_long_for_a_busy_session(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        ready = multiprocessing.Event()
+        p = multiprocessing.Process(target=hold_lock, args=(dg.session_dir(SID), 6, ready))
+        p.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            self.fake_reads_record()
+            t0 = time.time()
+            out = self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/short.md"),
+                                                        "content": "One door for everything\n"})
+            self.assertLess(time.time() - t0, 6)
+        finally:
+            p.terminate()
+            p.join()
+        self.assertEqual((out or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+
 if __name__ == "__main__":
     unittest.main()
