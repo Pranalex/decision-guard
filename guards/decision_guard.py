@@ -578,31 +578,72 @@ RECORD_MAX = 5000
 CLEAR_USER_SAID = 0.9  # p(the user said it) from this up: the line goes in the record
 
 
+LOCK_WAIT = 2.0  # seconds a record lock may be waited for inside the hook
+
+
+class _rlock:
+    """Like `locked`, but gives up after LOCK_WAIT seconds (raises TimeoutError) instead of waiting forever."""
+    def __init__(self, d):
+        self.d = d
+
+    def __enter__(self):
+        os.makedirs(self.d, exist_ok=True)
+        self.f = open(os.path.join(self.d, ".lock"), "w")
+        end = time.time() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.time() >= end:
+                    self.f.close()
+                    raise TimeoutError(f"record lock busy: {self.d}")
+                time.sleep(0.02)
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
 def _git_text(folder, args):
     out = git_out(folder, args)
     return out.decode("utf-8", "replace").strip() if out else ""
 
 
+def _existing_folder(path):
+    """The doc's folder, or its nearest existing parent (a new doc's folder may not exist yet), realpath'd."""
+    folder = os.path.dirname(os.path.abspath(path))
+    while not os.path.isdir(folder) and folder != os.path.dirname(folder):
+        folder = os.path.dirname(folder)
+    return os.path.realpath(folder)
+
+
+_WHERE = {}  # folder -> (worktree toplevel, branch, absolute common git dir); git is asked once per folder
+
+
+def _record_where(folder):
+    if folder not in _WHERE:
+        top = _git_text(folder, ["rev-parse", "--show-toplevel"])
+        top = os.path.realpath(top) if top else (git_root(folder) or "")
+        branch = _git_text(top, ["rev-parse", "--abbrev-ref", "HEAD"]) if top else ""
+        common = _git_text(folder, ["rev-parse", "--git-common-dir"])
+        common = os.path.realpath(os.path.join(folder, common)) if common else ""
+        _WHERE[folder] = (top, branch, common)
+    return _WHERE[folder]
+
+
 def record_dir(doc_path):
     """<git common dir>/decision-guard (absolute), or None outside git."""
-    folder = os.path.dirname(os.path.abspath(doc_path))
-    while folder and not os.path.isdir(folder) and folder != os.path.dirname(folder):
-        folder = os.path.dirname(folder)  # a new doc's folder may not exist yet
-    common = _git_text(folder, ["rev-parse", "--git-common-dir"])
-    if not common:
-        return None
-    return os.path.join(os.path.realpath(os.path.join(folder, common)), RECORD_SUBDIR)
+    common = _record_where(_existing_folder(doc_path))[2]
+    return os.path.join(common, RECORD_SUBDIR) if common else None
 
 
 def record_entry(line, doc_path, session, p_user):
-    doc = os.path.abspath(doc_path)
-    folder = os.path.dirname(doc)
-    while folder and not os.path.isdir(folder) and folder != os.path.dirname(folder):
-        folder = os.path.dirname(folder)
-    top = _git_text(folder, ["rev-parse", "--show-toplevel"])
-    top = os.path.realpath(top) if top else (git_root(folder) or "")
-    branch = _git_text(top, ["rev-parse", "--abbrev-ref", "HEAD"]) if top else ""
-    rel = os.path.relpath(os.path.join(os.path.realpath(folder), os.path.basename(doc)), top) if top else doc
+    top, branch, _ = _record_where(_existing_folder(doc_path))
+    folder = os.path.dirname(os.path.abspath(doc_path))
+    real = os.path.join(os.path.realpath(folder), os.path.basename(doc_path)) if os.path.isdir(folder) \
+        else os.path.abspath(doc_path)
+    rel = os.path.relpath(real, top) if top else os.path.abspath(doc_path)
     return {"key": fkey(line), "line": line, "rel": rel, "worktree": top, "branch": branch,
             "session": (session or "")[:8], "t": time.strftime("%Y-%m-%dT%H:%M:%S"), "p": p_user}
 
@@ -618,34 +659,34 @@ def _record_hashes():
 
 def _record_store_hash(rdir, sha):
     """Set (or, with None, remove) the stored sha1 of one record. Several repos share this file: lock it."""
-    os.makedirs(STATE, exist_ok=True)
-    with locked(STATE):
+    with _rlock(STATE):
         h = _record_hashes()
         if sha is None:
             h.pop(rdir, None)
         else:
             h[rdir] = sha
         tmp = os.path.join(STATE, f"{RECORD_HASHES}.{os.getpid()}.tmp")
-        with open(tmp, "w") as f:
-            json.dump(h, f)
-        os.replace(tmp, os.path.join(STATE, RECORD_HASHES))
+        try:
+            with open(tmp, "w") as f:
+                json.dump(h, f)
+            os.replace(tmp, os.path.join(STATE, RECORD_HASHES))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 def _record_read(rdir):
-    """Entries of the file if it is the one the guard wrote, else []. Caller holds locked(rdir)."""
+    """Entries of the file if it is the one the guard wrote, else []. Caller holds _rlock(rdir)."""
     path = os.path.join(rdir, RECORD_FILE)
     try:
         with open(path, "rb") as f:
             raw = f.read()
-    except OSError:
+    except FileNotFoundError:
         return []
     if hashlib.sha1(raw).hexdigest() != _record_hashes().get(rdir):
-        try:
-            os.replace(path, f"{path}.set-aside-{time.strftime('%Y%m%d-%H%M%S')}")
-        except OSError:
-            pass
-        _record_store_hash(rdir, None)
         log({"record_set_aside": rdir})
+        os.replace(path, f"{path}.set-aside-{time.strftime('%Y%m%d-%H%M%S')}")
+        _record_store_hash(rdir, None)
         return []
     out = []
     for ln in raw.decode("utf-8", "replace").splitlines():
@@ -659,22 +700,35 @@ def _record_read(rdir):
 
 
 def record_load(rdir):
-    if not os.path.isfile(os.path.join(rdir, RECORD_FILE)):
+    """The record's entries; [] if there is none, it was changed outside the guard, or storage fails."""
+    try:
+        if not os.path.isfile(os.path.join(rdir, RECORD_FILE)):
+            return []
+        with _rlock(rdir):  # the lock record_save holds while it replaces the file and its stored sha1
+            return _record_read(rdir)
+    except (OSError, TimeoutError) as e:
+        log({"record_error": f"load {rdir}: {e}"})
         return []
-    with locked(rdir):  # the same lock record_save holds while it replaces the file and its stored sha1
-        return _record_read(rdir)
 
 
 def record_save(rdir, entries):
-    os.makedirs(rdir, exist_ok=True)
-    with locked(rdir):
-        kept = (_record_read(rdir) + list(entries))[-RECORD_MAX:]
-        data = "".join(json.dumps(e) + "\n" for e in kept).encode()
-        tmp = os.path.join(rdir, f"{RECORD_FILE}.{os.getpid()}.tmp")
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, os.path.join(rdir, RECORD_FILE))
-        _record_store_hash(rdir, hashlib.sha1(data).hexdigest())
+    """Append entries (newest RECORD_MAX kept). Does nothing, and logs, if storage fails."""
+    tmp = os.path.join(rdir, f"{RECORD_FILE}.{os.getpid()}.tmp")
+    try:
+        with _rlock(rdir):
+            kept = (_record_read(rdir) + list(entries))[-RECORD_MAX:]
+            data = "".join(json.dumps(e) + "\n" for e in kept).encode()
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, os.path.join(rdir, RECORD_FILE))
+            _record_store_hash(rdir, hashlib.sha1(data).hexdigest())
+    except (OSError, TimeoutError) as e:
+        log({"record_error": f"save {rdir}: {e}"})
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 SAME_BELOW = 0.5  # p(the short line claims more) under this: it says what its original said

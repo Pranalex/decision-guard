@@ -4,7 +4,7 @@
 The judge call is replaced by a fake, so nothing is sent anywhere.
 Run: python3 tests/test_record.py
 """
-import glob, multiprocessing, os, shutil, subprocess, sys, tempfile, unittest
+import glob, time, multiprocessing, os, shutil, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("DECISION_GUARD_JUDGE_TEMP", "1")  # test repos live in temp folders
@@ -64,6 +64,15 @@ def save_many(state, rd, doc, n):
     dg.STATE = state
     for i in range(50):
         dg.record_save(rd, [dg.record_entry(f"Decision {n}-{i}", doc, "s", .95)])
+
+
+def hold_lock(rdir, secs, ready):
+    """Child process: hold the record lock for a while."""
+    import fcntl
+    f = open(os.path.join(rdir, ".lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    ready.set()
+    time.sleep(secs)
 
 
 def git(*args, cwd):
@@ -134,13 +143,50 @@ class RecordStorage(unittest.TestCase):
 
     def test_record_keeps_newest(self):
         rd = dg.record_dir(self.doc("docs/plan.md"))
-        base = dg.record_entry("x", self.doc("docs/plan.md"), "s", .95)  # one entry, copied (git is slow)
-        dg.record_save(rd, [dict(base, key=f"Decision {i}", line=f"Decision {i}") for i in range(dg.RECORD_MAX + 10)])
+        dg.record_save(rd, [dg.record_entry(f"Decision {i}", self.doc("docs/plan.md"), "s", .95)
+                            for i in range(dg.RECORD_MAX + 10)])
         kept = dg.record_load(rd)
         self.assertEqual((len(kept), kept[0]["line"]), (dg.RECORD_MAX, "Decision 10"))
 
     def test_missing_record_is_empty(self):
         self.assertEqual(dg.record_load(dg.record_dir(self.doc("docs/plan.md"))), [])
+
+    def test_many_entries_cost_few_git_calls(self):
+        calls = []
+        real = dg.git_out
+        dg.git_out = lambda *a, **k: calls.append(a) or real(*a, **k)
+        try:
+            dg._WHERE.clear()
+            for i in range(200):
+                dg.record_entry(f"Decision {i}", self.doc("docs/plan.md"), "s", .95)
+        finally:
+            dg.git_out = real
+        self.assertLessEqual(len(calls), 3)
+
+    def test_unwritable_record_folder_degrades(self):
+        rd = dg.record_dir(self.doc("docs/plan.md"))
+        os.makedirs(rd)
+        os.chmod(rd, 0o500)
+        self.addCleanup(lambda: os.path.isdir(rd) and os.chmod(rd, 0o700))
+        dg.record_save(rd, [dg.record_entry("One door", self.doc("docs/plan.md"), "s", .95)])
+        self.assertEqual(dg.record_load(rd), [])
+        self.assertEqual([f for f in os.listdir(rd) if f.endswith(".tmp")], [])
+
+    def test_busy_lock_does_not_hang(self):
+        rd = self.saved_record(["One door for everything"])
+        ready = multiprocessing.Event()
+        p = multiprocessing.Process(target=hold_lock, args=(rd, 6, ready))
+        p.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            t0 = time.time()
+            self.assertEqual(dg.record_load(rd), [])
+            dg.record_save(rd, [dg.record_entry("Two doors", self.doc("docs/plan.md"), "s", .95)])
+            self.assertLess(time.time() - t0, 6)
+        finally:
+            p.terminate()
+            p.join()
+        self.assertEqual(len(dg.record_load(rd)), 1)  # the skipped save left the record as it was
 
 
 if __name__ == "__main__":
