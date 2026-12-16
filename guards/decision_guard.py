@@ -153,17 +153,45 @@ def _asked(inp):
     return "\n".join(x for x in out if x)
 
 
+def on_branch(records):
+    """Ids of the records on the chat's current branch: from the newest record back through each one's parent (a
+    compaction links back through logicalParentUuid). A rewind starts a new branch from an earlier message, and the
+    messages it left behind stay in the file: they are not the user's any more. None (read every record) when the
+    file has no ids. If a parent is missing from the file, every record before the break counts, as before."""
+    ids = {e["uuid"]: (n, e) for n, e in enumerate(records) if isinstance(e.get("uuid"), str) and not e.get("isSidechain")}
+    if not ids:
+        return None
+    leaf = max(ids.values(), key=lambda x: x[0])[1]
+    keep, u = set(), leaf["uuid"]
+    while u in ids and u not in keep:
+        keep.add(u)
+        e = ids[u][1]
+        u = e.get("parentUuid") or e.get("logicalParentUuid")
+    if u and u not in ids:  # broken link: keep what came before the earliest record reached
+        first = min(ids[k][0] for k in keep)
+        keep |= {k for k, (n, _) in ids.items() if n < first}
+    return keep
+
+
 def conversation(transcript_path):
-    """USER/ASSISTANT turns, newest kept, within CONTEXT_CHARS. Question-dialog answers count as USER."""
+    """USER/ASSISTANT turns, newest kept, within CONTEXT_CHARS. Question-dialog answers count as USER. Only the
+    chat's current branch counts (on_branch): messages a rewind left behind are not read."""
     turns, asks = [], {}  # question-box call id -> index of its asked turn (None: nothing to show)
     pairs = {}  # index of an answer -> index of the asked turn it answers: _pack keeps them together
     try:
+        records = []
         for raw in open(transcript_path, encoding="utf-8", errors="ignore"):
             try:
                 e = json.loads(raw)
             except ValueError:
                 continue
+            if isinstance(e, dict):
+                records.append(e)
+        branch = on_branch(records)
+        for e in records:
             if e.get("isMeta") or e.get("isSidechain"):
+                continue
+            if branch is not None and isinstance(e.get("uuid"), str) and e["uuid"] not in branch:
                 continue
             msg = e.get("message") or {}
             role, content = msg.get("role"), msg.get("content")

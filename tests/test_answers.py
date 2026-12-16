@@ -118,6 +118,41 @@ class Answers(unittest.TestCase):
         for o in opts:
             self.assertIn(o, c)
 
+    def linked(self, uid, parent, rec, **extra):  # a record as Claude Code writes it: its id and its parent's
+        return {**rec, "uuid": uid, "parentUuid": parent, **extra}
+
+    def test_rewound_messages_do_not_count(self):
+        # the user rewound to before a question box: its answer is no longer theirs to count
+        u = lambda t: {"type": "user", "message": {"role": "user", "content": t}}
+        a = lambda t: {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": t}]}}
+        c = self.convo([self.linked("u1", None, u("Plan the doors")),
+                        self.linked("a1", "u1", ask_multi("t1", "Which are yours?", ["One door for everything"])),
+                        self.linked("r1", "a1", result("t1", 'User has answered your questions: "Which are yours?"="Line 1"')),
+                        self.linked("a2", "r1", a("Saved.")),
+                        self.linked("u2", "u1", u("Start over, ask me again")),  # the rewind
+                        self.linked("a3", "u2", a("Asking again."))])
+        self.assertIn("Plan the doors", c)
+        self.assertIn("Start over, ask me again", c)
+        for gone in ("One door for everything", "Line 1", "Saved."):
+            self.assertNotIn(gone, c)
+
+    def test_messages_before_a_compaction_still_count(self):
+        u = lambda t: {"type": "user", "message": {"role": "user", "content": t}}
+        a = lambda t: {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": t}]}}
+        c = self.convo([self.linked("u1", None, u("We use one door for everything")),
+                        self.linked("a1", "u1", a("Noted.")),
+                        self.linked("s1", None, {"type": "system", "subtype": "compact_boundary"}, logicalParentUuid="a1"),
+                        self.linked("u2", "s1", u("Now write the plan"))])
+        self.assertIn("We use one door for everything", c)
+        self.assertIn("Now write the plan", c)
+
+    def test_broken_link_keeps_everything_before_it(self):
+        # a parent the file doesn't hold (a copied or cut file): earlier messages are kept, as before
+        u = lambda t: {"type": "user", "message": {"role": "user", "content": t}}
+        c = self.convo([self.linked("u1", None, u("We use one door for everything")),
+                        self.linked("u2", "missing", u("Now write the plan"))])
+        self.assertIn("We use one door for everything", c)
+
     def test_offered_options_kept_whole_when_packed(self):
         filler = [{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "x" * 1400}]}}] * 60
         opts = [f"Option text number {i} " + "y" * 150 for i in range(16)]  # longer than PAIR_CHARS

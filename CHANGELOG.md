@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- Fixed: after the user rewound a chat, the guard still read the messages the rewind left behind (it read the whole chat file), so an answer the user had taken back still counted as theirs. Only the chat's current branch is read now; messages from before a compaction still count.
+
 ## 0.3.2
 
 - Fixed: in long sessions the question boxes, with the text of each option, were left out of what the judge saw: the user's older messages filled the space first. Ticked answers arrived as bare labels ("Line 3"), so lines the user had just ticked were still blocked, and so were answers to earlier questions. An answer is now always kept together with its question box.
