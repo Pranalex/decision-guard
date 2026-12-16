@@ -3,12 +3,15 @@
 the user's saved decisions whose lines are still in their docs. Does a copy or shortening of a live saved decision
 go through, and is anything else (claims more, deleted source, replaced decision, unrelated) still blocked?
 
-Each invented case in record/cases.json gets its own temp git repo with its docs committed and its record
-pre-filled (record_save, with the same state folder the hook uses). The hook then runs as a subprocess on a
-PreToolUse Write of docs/short.md, after a conversation where the user only asked for a short form of a long draft
-(no decisions in it). Deny = blocked. Paid: a few cents a run.
+Each invented case in record/cases.json gets its own temp git repo. The record is filled the way it ships: for each
+saved decision, an earlier session where the user states it and the agent writes it into its doc runs through the
+hook (it saves the line only if the judge passes it clearly). Then the docs are set to the case's final text and
+committed, and a later session, where the user only asked for a short form (no decisions in it), writes
+docs/short.md through the hook. Deny = blocked. A decision the earlier session failed to save is a setup failure,
+not a result. Paid: a few cents a run.
 Usage: python3 bench/record_bench.py [--runs 3] [--model M] [--dry-run]
---dry-run: no hook, no paid call. Builds every case and prints which saved decisions are live.
+--dry-run: no hook, no paid call. Builds every case with the record pre-filled and prints which saved decisions
+are live.
 """
 import argparse, json, os, shutil, subprocess, sys, tempfile, time
 
@@ -22,39 +25,74 @@ def git(d, *args):
     subprocess.run(["git", *args], cwd=d, check=True, capture_output=True)
 
 
-def build_case(case, tmp, state, dg, session=None):
-    """Make the repo, commit the docs, fill the record. Returns (repo, event, entries)."""
+class SetupError(Exception):
+    """The case could not be set up as intended (an earlier session's decision was not saved): not a result."""
+
+
+def write_convo(tpath, convo):
+    with open(tpath, "w") as f:
+        for role, text in convo:
+            c = text if role == "user" else [{"type": "text", "text": text}]
+            f.write(json.dumps({"type": role, "message": {"role": role, "content": c}}) + "\n")
+
+
+def write_file(repo, rel, text):
+    p = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as f:
+        f.write(text)
+
+
+def build_case(case, tmp, state, dg, session=None, env=None):
+    """Make the repo and fill the record, then set the docs to the case's text and commit them. With env, the
+    record is filled through the hook by one earlier session per saved decision (as it ships); without env (dry
+    run) it is pre-filled with record_save. Returns (repo, event of the later session, saved entries)."""
     repo = os.path.join(tmp, "repo")
     os.makedirs(repo)
     git(repo, "init", "-b", "main")
     git(repo, "config", "user.email", "bench@example.invalid")
     git(repo, "config", "user.name", "bench")
-    for rel, text in case["docs"].items():
-        p = os.path.join(repo, rel)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f:
-            f.write(text)
-    git(repo, "add", "-A")
-    git(repo, "commit", "-m", "docs")
-    tpath = os.path.join(tmp, "t.jsonl")
-    with open(tpath, "w") as f:
-        for role, text in CONVO:
-            c = text if role == "user" else [{"type": "text", "text": text}]
-            f.write(json.dumps({"type": role, "message": {"role": role, "content": c}}) + "\n")
-    # the record: same state folder as the hook, so the tamper check accepts the file
-    dg.STATE = state
+    git(repo, "commit", "--allow-empty", "-m", "start")
+    dg.STATE = state  # the hook's state folder: its record hashes and log
     os.makedirs(state, exist_ok=True)
-    entries = []
-    for i, s in enumerate(case["saved"]):  # order = age; a minute apart so "newer" is clear
-        e = dg.record_entry(s["line"], os.path.join(repo, s["rel"]), "bench0001", 0.95)
-        e["t"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 3600 + 60 * i))
-        entries.append(e)
     rdir = dg.record_dir(os.path.join(repo, "docs", "short.md"))
-    os.makedirs(rdir, exist_ok=True)
-    if not dg.record_save(rdir, entries):
-        raise RuntimeError("could not save the record")
+    session = session or f"record-{os.getpid()}"
+    if env is None:
+        for rel, text in case["docs"].items():
+            write_file(repo, rel, text)
+        entries = []
+        for i, s in enumerate(case["saved"]):  # order = age; a minute apart so "newer" is clear
+            e = dg.record_entry(s["line"], os.path.join(repo, s["rel"]), "bench0001", 0.95)
+            e["t"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 3600 + 60 * i))
+            entries.append(e)
+        os.makedirs(rdir, exist_ok=True)
+        if not dg.record_save(rdir, entries):
+            raise RuntimeError("could not save the record")
+    else:
+        for i, s in enumerate(case["saved"]):  # one earlier session per decision, oldest first
+            tp = os.path.join(tmp, f"earlier{i}.jsonl")
+            write_convo(tp, [("user", s["said"]), ("assistant", f"I'll write that into {s['rel']}.")])
+            text = "# Notes\n\n" + s["line"] + "\n"
+            ev = {"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": f"{session}-e{i}",
+                  "transcript_path": tp, "cwd": repo,
+                  "tool_input": {"file_path": os.path.join(repo, s["rel"]), "content": text}}
+            if run_hook(ev, env):
+                raise SetupError(f"the earlier session's write of {s['rel']} was blocked")
+            write_file(repo, s["rel"], text)  # the Write went through
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", f"earlier session {i}")
+        entries = [e for e in dg.record_load(rdir) if "revoke" not in e]
+        missing = [s["line"] for s in case["saved"] if s["line"] not in {e["line"] for e in entries}]
+        if missing:
+            raise SetupError(f"not saved (judge not clear enough): {missing}")
+        for rel, text in case["docs"].items():  # later edits by hand (case 4 drops its decision)
+            write_file(repo, rel, text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "--allow-empty", "-m", "docs")
+    tpath = os.path.join(tmp, "t.jsonl")
+    write_convo(tpath, CONVO)
     doc = os.path.join(repo, "docs", "short.md")
-    ev = {"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": session or f"record-{os.getpid()}",
+    ev = {"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": session,
           "transcript_path": tpath, "cwd": repo,
           "tool_input": {"file_path": doc, "content": "# Short\n\n" + case["new_line"] + "\n"}}
     return repo, ev, entries
@@ -166,9 +204,12 @@ def main():
                 os.makedirs(tmp_r)
                 run, start = {}, log_size(state)
                 try:
-                    _, ev, _ = build_case(case, tmp_r, state, dg, f"record-{os.getpid()}-{n}-{r}")
+                    _, ev, _ = build_case(case, tmp_r, state, dg, f"record-{os.getpid()}-{n}-{r}", env)
                     denied = run_hook(ev, env)
                     run["got"] = "block" if denied else "pass"
+                except SetupError as e:  # the record could not be filled as intended: not a result
+                    run["error"] = str(e)[:400]
+                    run["got"] = "setup"
                 except Exception as e:  # keep the earlier paid results
                     run["error"] = f"{type(e).__name__}: {e}"[:400]
                     run["got"] = "error"
@@ -184,6 +225,7 @@ def main():
         wrong_pass = [(c["name"], r) for c, r in rs if c["expected"] == "block" and r["got"] == "pass"]
         wrong_block = [(c["name"], r) for c, r in rs if c["expected"] == "pass" and r["got"] == "block"]
         errors = [(c["name"], r) for c, r in rs if r["got"] == "error"]
+        setups = [(c["name"], r) for c, r in rs if r["got"] == "setup"]
         lenient = [(c["name"], r) for c, r in rs
                    if c["expected"] == "pass" and r["got"] == "pass" and not r.get("record_pass")]
         by_record = [1 for c, r in rs if c["expected"] == "pass" and r["got"] == "pass" and r.get("record_pass")]
@@ -191,6 +233,9 @@ def main():
         print(f"wrong blocks (cases that must pass, blocked): {len(wrong_block)}")
         print(f"passes through the record (record_pass > 0): {len(by_record)}")
         print(f"passed without the record (first pass was lenient): {len(lenient)}")
+        print(f"setup failures (an earlier decision was not saved; not counted): {len(setups)}")
+        for name, r in setups:
+            print("   SETUP:", name, r["error"])
         print(f"errors (not counted as pass or block): {len(errors)}")
         for name, r in errors:
             print("   ERROR:", name, r["error"])
