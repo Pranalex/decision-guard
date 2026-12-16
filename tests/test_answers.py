@@ -125,5 +125,14 @@ class Answers(unittest.TestCase):
         self.assertEqual(dg.user_mark(self.convo([hi])), dg.user_mark(self.convo([hi, fake])))
 
 
+    def test_malformed_question_box_does_not_stop_the_check(self):
+        bad = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t9", "name": "AskUserQuestion",
+             "input": {"questions": [{"question": "Which?", "options": 5},
+                                     {"question": "And?", "options": [{"label": None, "description": "Two doors"}]}]}}]}}
+        c = self.convo([{"type": "user", "message": {"role": "user", "content": "Plan the doors"}}, bad])
+        self.assertIn("Plan the doors", c)
+        self.assertNotIn("None", c)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -141,9 +141,10 @@ def _asked(inp):
         if not isinstance(q, dict):
             continue
         opts = []
-        for o in q.get("options") or []:
+        options = q.get("options")
+        for o in options if isinstance(options, list) else []:
             if isinstance(o, dict):
-                label, desc = str(o.get("label", "")).strip(), str(o.get("description", "")).strip()
+                label, desc = str(o.get("label") or "").strip(), str(o.get("description") or "").strip()
                 opts.append(f"{label} \u2014 {desc}" if label and desc else label or desc)
         out.append(str(q.get("question", "")).strip() + ("\nOptions: " + "; ".join(opts) if opts else ""))
     return "\n".join(x for x in out if x)
@@ -804,6 +805,22 @@ RECORD_HEADER = ("DECISIONS THE USER MADE IN EARLIER SESSIONS (each was checked 
                  "on the same topic):")
 
 
+def _file_id(p):
+    """(device, inode) of an existing file, else None: the same file under any spelling of its path (macOS file
+    names ignore letter case)."""
+    try:
+        st = os.stat(p)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _doc_name(rel):
+    """A doc's file name for matching moved docs and revokes, letter case ignored (it only ever narrows what
+    counts)."""
+    return os.path.basename(rel or "").casefold()
+
+
 def record_live(entries, worktree, before=None):
     """Entries whose line is still in its doc in this worktree, newest first. `entries` in record order (oldest
     first, as record_load gives them): a saved decision with a revoke for the same key and doc file name (any
@@ -815,13 +832,21 @@ def record_live(entries, worktree, before=None):
     (it may be a lazy mapping)."""
     top = os.path.realpath(worktree)
     held = {os.path.realpath(k): k for k in (before or {})}  # doc path -> its key in `before`
+    held_ids = {i: p for p, i in ((p, _file_id(p)) for p in held) if i}  # the same docs, by file identity
+
+    def in_before(path):
+        """`path` as a key of `held` (the same file under another spelling counts), or None."""
+        if path in held:
+            return path
+        return held_ids.get(_file_id(path)) if held_ids else None
     keys = {}  # doc path -> set of fkeys of its lines, or None when it can't be told
     deadline = time.monotonic() + RECORD_MOVE_SECONDS
     tracked = []  # git-tracked docs, listed on first need
 
     def keys_of(path):
         if path not in keys:
-            text = before[held[path]] if path in held else (read_text(path) if os.path.isfile(path) else None)
+            hp = in_before(path)
+            text = before[held[hp]] if hp else (read_text(path) if os.path.isfile(path) else None)
             keys[path] = None if text is None else {fkey(x) for x in text.splitlines()}
         return keys[path]
 
@@ -829,25 +854,25 @@ def record_live(entries, worktree, before=None):
         if not tracked:
             out = git_out(top, ["ls-files", "-z"], timeout=max(0.5, deadline - time.monotonic()))
             tracked.append([x for x in out.decode("utf-8", "replace").split("\0") if x] if out else [])
-        name = os.path.basename(rel)
-        return [os.path.realpath(os.path.join(top, x)) for x in tracked[0] if os.path.basename(x) == name]
+        name = _doc_name(rel)
+        return [os.path.realpath(os.path.join(top, x)) for x in tracked[0] if _doc_name(x) == name]
 
-    revoked = {(e.get("revoke"), os.path.basename(e.get("rel") or "")): i  # newest revoke
+    revoked = {(e.get("revoke"), _doc_name(e.get("rel"))): i  # newest revoke
                for i, e in enumerate(entries) if "revoke" in e}
     live = []
     for i, e in enumerate(entries):
         if "revoke" in e:
             continue
         rel, key = e.get("rel"), e.get("key") or fkey(e.get("line", ""))
-        if not rel or not key or revoked.get((key, os.path.basename(rel)), -1) > i:
+        if not rel or not key or revoked.get((key, _doc_name(rel)), -1) > i:
             continue
         path = os.path.realpath(os.path.join(top, rel))
-        if path in held or os.path.isfile(path):
+        if in_before(path) or os.path.isfile(path):
             ok = key in (keys_of(path) or ())
         else:
             ok = False
             if time.monotonic() < deadline:
-                ok = any(c not in held and key in (keys_of(c) or ()) for c in moved_candidates(rel))
+                ok = any(not in_before(c) and key in (keys_of(c) or ()) for c in moved_candidates(rel))
         if ok:
             live.append(e)
     return sorted(live, key=lambda e: e.get("t", ""), reverse=True)
@@ -878,7 +903,7 @@ def record_revoke(items, transcript_path):
     (a newer saved entry). Copies anywhere else write nothing. Returns the items whose needed revoke could not be
     written, or whose record could not be read: the caller keeps them waiting, so their docs back nothing and the
     revoke is tried again. Never raises."""
-    name = lambda rel: os.path.basename(rel or "")
+    name = _doc_name
     failed, by_dir = [], {}
     for it in items:
         ln, path = it
@@ -912,7 +937,8 @@ def record_revoke(items, transcript_path):
                     if not rel or revoked.get((c["key"], name(rel)), -1) > i:
                         continue  # revoked since it was saved
                     target = os.path.realpath(os.path.join(c["worktree"], rel))
-                    if target == doc or (not os.path.exists(target) and name(rel) == name(c["rel"])):
+                    same = target == doc or (_file_id(target) is not None and _file_id(target) == _file_id(doc))
+                    if same or (not os.path.exists(target) and name(rel) == name(c["rel"])):
                         out[(c["key"], c["rel"])] = {"revoke": c["key"], "rel": c["rel"], "worktree": c["worktree"],
                                                      "branch": c["branch"], "session": c["session"], "t": c["t"]}
                         need.append(it)
@@ -2910,8 +2936,12 @@ def _target_dirs(prog, args):
             out.append(args[i + 1])
         elif a.startswith("--target-directory="):
             out.append(a.split("=", 1)[1])
-        elif a.startswith("-t") and not a.startswith("--") and len(a) > 2:
-            out.append(a[2:])
+        elif re.match(r"^-[A-Za-z]*t", a) and not a.startswith("--"):  # -t, -tDIR, -at DIR, -atDIR
+            rest = a[a.index("t", 1) + 1:]
+            if rest:
+                out.append(rest)
+            elif i + 1 < len(args):
+                out.append(args[i + 1])
     return out or None
 
 
@@ -2928,15 +2958,12 @@ def record_named_in(cmd):
         prog, args, _ = program(toks)
         if prog in _RM_LIKE and any(_names_record(a) for a in args):
             return True
-        if prog in _CP_LIKE:
-            dirs = _target_dirs(prog, args)
-            if dirs is not None:
-                if any(_names_record(d) for d in dirs):
-                    return True
-            else:
-                plain = [a for a in args if not a.startswith("-")]
-                if plain and _names_record(plain[-1]):
-                    return True
+        if prog in _CP_LIKE:  # the -t destination and the last argument: a "-t" may be another flag's value
+            if any(_names_record(d) for d in _target_dirs(prog, args) or ()):
+                return True
+            plain = [a for a in args if not a.startswith("-")]
+            if plain and _names_record(plain[-1]):
+                return True
         if any(_names_record(a) for a in args) and writes_files(prog, args):
             return True
     return False
@@ -2957,8 +2984,8 @@ def record_check_after(cwd):
         return ("DECISION GUARD: the last command changed the record of the user's decisions (" + path + "). "
                 "Only the decision guard writes it. The record was set aside: decisions from earlier sessions now "
                 "need the user's confirmation again. Tell the user.")
-    except (OSError, TimeoutError) as e:
-        log({"record_error": f"check {cwd}: {e}"[:200]})
+    except Exception as e:  # never lets a failure here skip judging the command
+        log({"record_error": f"check {cwd}: {type(e).__name__}: {e}"[:200]})
         return None
 
 
@@ -3309,11 +3336,14 @@ def main():
         log({"error": str(e)[:300], "tool": tool, "event": event,
              "session": (data.get("session_id") or "")[:8]})
         if unjudged and unjudged[1]:
-            try:  # if the write happens, its lines are judged after the next shell command
+            try:  # if the write happens, its lines are judged after the next shell command. A line whose words the
+                # doc already holds (only its formatting changes) is not new, as for shell writes: queued, it would
+                # be judged later beside its own saved decision and revoke it
+                held = {fkey(x) for x in (read_text(unjudged[0]) or "").splitlines()}
                 add_pending(session_dir(data.get("session_id")),
                             [{"line": ln, "path": unjudged[0], "t": time.time(),
                               "tries": 0 if isinstance(e, judge.JudgeBusy) else 1}
-                             for ln in dict.fromkeys(unjudged[1])])
+                             for ln in dict.fromkeys(unjudged[1]) if fkey(ln) not in held])
             except OSError:
                 pass
         if isinstance(e, judge.JudgeOverBudget):

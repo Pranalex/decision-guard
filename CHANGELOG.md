@@ -5,6 +5,7 @@
 - Added: a record of the user's decisions. A line that passes clearly because the user decided it is saved. When a later line is blocked, it is judged once more with the saved decisions whose lines are still in their docs (in this worktree). Before, copying or shortening a decision made in an earlier session (a short form of a long plan) was blocked, because the judge sees only the current session. In a git repo the record is in `.git/decision-guard/` (never committed, shared by worktrees); in a project without git, in the guard's data folder, one per project.
 - Added: only the guard writes the record. Write/Edit on it and shell commands that write to it are blocked; any other change is caught after the command, and the record is set aside.
 - Changed: when lines are blocked, the agent is told to ask with a checkbox list, one box per line, never one "approve all". The options the agent offered in a question box now reach the judge, not only the ticked labels.
+- Fixed: a line of the agent's own text (or of a question box it offered) that starts like "USER: ..." could read to the judge as the user's words. Such lines are now quoted with "> ".
 - New benchmark: `bench/record_bench.py`.
 
 ## 0.2.5

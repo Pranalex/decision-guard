@@ -1012,7 +1012,62 @@ class RecordUse(RecordUseBase):
                     "cp --target-directory=.git/decision-guard decisions.jsonl",
                     "install -t.git/decision-guard decisions.jsonl"):
             self.assertTrue(dg.record_named_in(cmd), cmd)
-        self.assertFalse(dg.record_named_in("cp -t /tmp/out .git/decision-guard/decisions.jsonl"))
+
+
+    # ---- final review fixes ----
+    def test_reformatted_decision_queued_in_an_outage_is_not_revoked(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+
+        def down(convo, lines, **k):
+            raise judge.JudgeUnavailable("network: down")
+        judge.judge = down
+        text = "# Plan\n**One door for everything**\n"
+        out = self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/long.md"), "content": text})
+        self.assertIn("systemMessage", out)  # judge down: the write goes through with a warning
+        self.write("docs/long.md", text)
+
+        def always_block(convo, lines, **k):
+            self.convos.append(convo)
+            return [BLOCKED for _ in lines], 0.001
+        judge.judge = always_block
+        self.run_shell("true")
+        self.assertEqual([r for r in dg.record_load(self.rd) if "revoke" in r], [])
+        self.assertEqual(len(dg.record_live(dg.record_load(self.rd), self.repo)), 1)
+
+    def test_revival_through_a_differently_cased_path_stays_blocked(self):
+        probe = self.doc("docs/CaseProbe.md")
+        self.write("docs/caseprobe.md", "x\n")
+        if not os.path.exists(probe):
+            self.skipTest("case-sensitive file system")
+        os.unlink(self.doc("docs/caseprobe.md"))
+        self.write("docs/long.md", "# Long\nOne door for everything\n")
+        self.git("add", "docs/long.md")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "doc")
+        # saved through a path typed in another case: the file on disk is docs/long.md
+        dg.record_save(self.rd, [dg.record_entry("One door for everything", self.doc("docs/Long.md"), "abcdef12", .95)])
+        self.write("docs/long.md", "# Long\n")  # the user changed their mind
+        self.fake_reads_record()
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/long.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+        self.assertEqual(len([r for r in dg.record_load(self.rd) if "revoke" in r]), 1)
+
+    def test_record_check_failure_does_not_skip_the_command(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        real = dg._record_read
+
+        def broken(*a, **k):
+            raise ValueError("bad record")
+        dg._record_read = broken
+        try:
+            self.assertIsNone(dg.record_check_after(self.repo))
+        finally:
+            dg._record_read = real
+
+    def test_copy_forms_that_hide_the_destination_are_denied(self):
+        for cmd in ("cp -S -tx a .git/decision-guard/decisions.jsonl",
+                    "cp -at .git/decision-guard decisions.jsonl",
+                    "cp -t /tmp/out .git/decision-guard/decisions.jsonl"):
+            self.assertTrue(dg.record_named_in(cmd), cmd)
 
 class NonGitProject(RecordUseBase):
     """A project folder with no git: its record lives in the guard's data folder, one per project (the folder
