@@ -809,30 +809,26 @@ class RecordUse(RepoCase):
         self.assertEqual(dg.record_evidence([revoke("docs/long.md")]), "")
 
 
-    # ---- fix round 3: a revoke counts only in its own worktree ----
-    def test_revoke_in_one_worktree_leaves_the_decision_live_in_another(self):
+    # ---- revokes count in every worktree (fix round 4) ----
+    def test_revoke_written_in_one_worktree_stops_the_decision_in_another(self):
         self.saved_record(["One door for everything"], doc="docs/long.md")  # really in worktree A's doc
         wt = self.add_worktree("other")
         self.write_in(wt, "docs/long.md", "# Long\n")  # worktree B's copy of the doc dropped the line
-        self.write_in(wt, "docs/short.md", "# Short, in B\n")  # not a whole-file copy of A's short.md later
         self.fake_reads_record()
         out = self.run_shell("printf 'One door for everything\\n' >> docs/long.md", cwd=wt)  # revival in B
         self.assertEqual((out or {}).get("decision"), "block")
         self.assertEqual([(r["rel"], r["worktree"]) for r in dg.record_load(self.rd) if "revoke" in r],
                          [("docs/long.md", wt)])
-        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")  # copy in A: backed
-        self.assertIsNone(out)
-        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md", cwd=wt)  # copy in B: not
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")  # copy in A
         self.assertEqual((out or {}).get("decision"), "block")
 
-    def test_revoke_written_once_per_worktree(self):
+    def test_revoke_written_once(self):
         ln = "One door for everything"
         self.saved_record([ln], doc="docs/long.md")
         wt = self.add_worktree("other")
         for doc in (self.doc("docs/long.md"), self.doc("docs/long.md"), os.path.join(wt, "docs/long.md")):
-            dg.record_revoke([(ln, doc)], self.tp)
-        self.assertEqual([r["worktree"] for r in dg.record_load(self.rd) if "revoke" in r], [self.repo, wt])
-
+            self.assertEqual(dg.record_revoke([(ln, doc)], self.tp), [])
+        self.assertEqual([r["worktree"] for r in dg.record_load(self.rd) if "revoke" in r], [self.repo])
 
     # ---- fix round 3, addendum ----
     def test_failed_revoke_turns_the_record_off_for_the_rest_of_the_call(self):
@@ -850,6 +846,8 @@ class RecordUse(RepoCase):
         self.assertEqual((out or {}).get("decision"), "block")
         self.assertEqual([r for r in dg.record_load(self.rd) if "revoke" in r], [])
         self.assertFalse(any(HEADER in c for c in self.convos))
+        pend = dg.load(dg.session_dir(SID), "pending.json", [])  # still waiting: its doc backs nothing
+        self.assertIn(("One door for everything", self.doc("docs/long.md")), [(e["line"], e["path"]) for e in pend])
 
     def test_flagged_revival_in_a_moved_doc_revokes_the_decision(self):
         self.saved_record(["One door for everything"], doc="docs/plan.md")
@@ -872,11 +870,63 @@ class RecordUse(RepoCase):
         p.start()
         try:
             self.assertTrue(ready.wait(10))
-            self.assertFalse(dg.record_revoke([(ln, self.doc("docs/long.md"))], self.tp))
+            self.assertEqual(dg.record_revoke([(ln, self.doc("docs/long.md"))], self.tp),
+                             [(ln, self.doc("docs/long.md"))])
         finally:
             p.terminate()
             p.join()
-        self.assertTrue(dg.record_revoke([(ln, self.doc("docs/long.md"))], self.tp))
+        self.assertEqual(dg.record_revoke([(ln, self.doc("docs/long.md"))], self.tp), [])
+
+
+    # ---- fix round 4 ----
+    def test_copy_in_an_unrelated_doc_of_the_same_name_writes_no_revoke(self):
+        ln = "One door for everything"
+        self.saved_record([ln], doc="docs/README.md")  # still in its doc
+        self.write("other/README.md", "# Other\n" + ln + "\n")
+        self.assertEqual(dg.record_revoke([(ln, self.doc("other/README.md"))], self.tp), [])
+        self.assertEqual([r for r in dg.record_load(self.rd) if "revoke" in r], [])
+        self.assertEqual(len(dg.record_live(dg.record_load(self.rd), self.repo)), 1)
+
+    def tee_revival(self, reverse):
+        """A revival written into two docs by one command, docs listed by the guard in the given order."""
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.write("docs/long.md", "# Long\n")  # the user changed their mind
+        real = dg.scan
+        dg.scan = lambda *a, **k: dict(sorted(real(*a, **k).items(), reverse=reverse))
+        try:
+            self.fake_reads_record()
+            out = self.run_shell("printf 'One door for everything\\n' | tee -a docs/short.md docs/long.md >/dev/null")
+        finally:
+            dg.scan = real
+        self.assertEqual((out or {}).get("decision"), "block")
+        self.assertIn(self.doc("docs/short.md"), out["reason"])
+        self.assertIn(self.doc("docs/long.md"), out["reason"])
+        self.assertEqual([r["rel"] for r in dg.record_load(self.rd) if "revoke" in r], ["docs/long.md"])
+        self.write("docs/notes.md", "# Notes\n")  # so the copy is not a whole-file copy of short.md (skipped)
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/notes.md", sid="othr5678")
+        self.assertEqual((out or {}).get("decision"), "block")
+
+    def test_line_written_into_two_docs_revokes_its_saved_doc_long_listed_first(self):
+        self.tee_revival(reverse=False)
+
+    def test_line_written_into_two_docs_revokes_its_saved_doc_short_listed_first(self):
+        self.tee_revival(reverse=True)
+
+    def test_revoke_that_failed_is_retried_and_its_doc_backs_nothing_meanwhile(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.write("docs/long.md", "# Long\n")
+        real = dg.record_save
+        dg.record_save = lambda rdir, entries: False if any("revoke" in e for e in entries) else real(rdir, entries)
+        try:
+            self.fake_reads_record()
+            out = self.run_shell("printf 'One door for everything\\n' >> docs/long.md")  # call 1: revoke fails
+        finally:
+            dg.record_save = real
+        self.assertEqual((out or {}).get("decision"), "block")
+        self.assertEqual([r for r in dg.record_load(self.rd) if "revoke" in r], [])
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")  # call 2
+        self.assertEqual((out or {}).get("decision"), "block")
+        self.assertEqual([r["rel"] for r in dg.record_load(self.rd) if "revoke" in r], ["docs/long.md"])
 
 
 if __name__ == "__main__":

@@ -785,9 +785,8 @@ RECORD_HEADER = ("DECISIONS THE USER MADE IN EARLIER SESSIONS (each was checked 
 def record_live(entries, worktree, before=None):
     """Entries whose line is still in its doc in this worktree, newest first. `entries` in record order (oldest
     first, as record_load gives them): a saved decision with a revoke for the same key and doc file name (any
-    folder: moved docs are followed by name), written in this worktree, after it does not count (see
-    record_revoke); one saved after the revoke does, and so does one revoked only in another worktree (each
-    worktree has its own docs). Revokes themselves never count. The doc is
+    folder: moved docs are followed by name) after it does not count, in any worktree (see record_revoke); one
+    saved after the revoke does. Revokes themselves never count. The doc is
     <worktree>/<rel>; if it is gone, a git-tracked doc with the same file name is used. `before` maps a doc path
     to its text from before the current command (None = can't tell, nothing in that doc counts); such a doc is
     never read from disk. Each doc is read once, and a `before` text is only looked up when an entry needs it
@@ -811,9 +810,8 @@ def record_live(entries, worktree, before=None):
         name = os.path.basename(rel)
         return [os.path.realpath(os.path.join(top, x)) for x in tracked[0] if os.path.basename(x) == name]
 
-    revoked = {(e.get("revoke"), os.path.basename(e.get("rel") or "")): i  # newest revoke in this worktree
-               for i, e in enumerate(entries)
-               if "revoke" in e and os.path.realpath(e.get("worktree") or "/nonexistent") == top}
+    revoked = {(e.get("revoke"), os.path.basename(e.get("rel") or "")): i  # newest revoke
+               for i, e in enumerate(entries) if "revoke" in e}
     live = []
     for i, e in enumerate(entries):
         if "revoke" in e:
@@ -849,47 +847,58 @@ def record_evidence(entries, budget=RECORD_CHARS):
 
 
 def record_revoke(items, transcript_path):
-    """items: [(line, doc path)] a shell write left on disk although they were flagged, or never checked. Where the
-    doc's repo record holds a saved decision with the same key and doc file name (its line now repeats there,
-    unapproved; the file name, not the folder, so a moved doc is covered too), a revoke record is appended, tagged
-    with the doc's worktree: in that worktree the saved decision stops counting, in every session, until the user
-    decides it again (a newer saved entry). Other worktrees are not affected. Lines in other docs write nothing.
-    Returns False if a revoke was needed (or may have been: the record could not be read) but not written; then
-    the caller must not use the record. Never raises."""
-    ok, name = True, (lambda rel: os.path.basename(rel or ""))
-    try:
-        by_dir = {}
-        for ln, path in items:
+    """items: [(line, doc path)] a shell write left on disk although they were flagged, or never checked. A revoke
+    record is appended when the doc is the one record_live would read for a saved decision with the same key, in
+    the doc's worktree: <worktree>/<rel> itself, or, when that is gone, a doc with the same file name (a moved
+    doc). That saved decision then stops counting, in every worktree and session, until the user decides it again
+    (a newer saved entry). Copies anywhere else write nothing. Returns the items whose needed revoke could not be
+    written, or whose record could not be read: the caller keeps them waiting, so their docs back nothing and the
+    revoke is tried again. Never raises."""
+    name = lambda rel: os.path.basename(rel or "")
+    failed, by_dir = [], {}
+    for it in items:
+        ln, path = it
+        try:
             if not path or not path.lower().endswith(DOC_EXT):
                 continue
             rdir = record_dir(path)
             if rdir and os.path.isfile(os.path.join(rdir, RECORD_FILE)):
-                by_dir.setdefault(rdir, []).append(
-                    record_entry(STATUS_SUFFIX.sub("", ln), path, os.path.basename(transcript_path or ""), None))
-        for rdir, cands in by_dir.items():
+                c = record_entry(STATUS_SUFFIX.sub("", ln), path, os.path.basename(transcript_path or ""), None)
+                if c["worktree"]:
+                    by_dir.setdefault(rdir, []).append((it, c))
+        except Exception as e:
+            log({"record_error": f"revoke: {type(e).__name__}: {e}"[:200]})
+            failed.append(it)
+    for rdir, cands in by_dir.items():
+        try:
             entries = record_load(rdir)
             if not entries and _nonempty(os.path.join(rdir, RECORD_FILE)):
-                ok = False  # there is a record, but it could not be read: can't tell whether a revoke is needed
+                failed += [it for it, _ in cands]  # a record that could not be read: can't tell
                 continue
-            saved, revoked = {}, {}  # (key, file name) / (..., worktree) -> position of the newest such record
+            saved, revoked = {}, {}  # key -> [(position, rel)]; (key, file name) -> position of the newest revoke
             for i, e in enumerate(entries):
                 if "revoke" in e:
-                    wt = os.path.realpath(e.get("worktree") or "/nonexistent")
-                    revoked[(e.get("revoke"), name(e.get("rel")), wt)] = i
+                    revoked[(e.get("revoke"), name(e.get("rel")))] = i
                 else:
-                    saved[(e.get("key") or fkey(e.get("line", "")), name(e.get("rel")))] = i
-            out = {}
-            for c in cands:  # a saved decision not revoked in this worktree since it was saved
-                wt = os.path.realpath(c["worktree"] or "/nonexistent")
-                if saved.get((c["key"], name(c["rel"])), -1) > revoked.get((c["key"], name(c["rel"]), wt), -1):
-                    out[(c["key"], c["rel"])] = {"revoke": c["key"], "rel": c["rel"], "worktree": c["worktree"],
-                                                 "branch": c["branch"], "session": c["session"], "t": c["t"]}
+                    saved.setdefault(e.get("key") or fkey(e.get("line", "")), []).append((i, e.get("rel")))
+            out, need = {}, []
+            for it, c in cands:
+                doc = os.path.realpath(os.path.join(c["worktree"], c["rel"]))
+                for i, rel in saved.get(c["key"], ()):
+                    if not rel or revoked.get((c["key"], name(rel)), -1) > i:
+                        continue  # revoked since it was saved
+                    target = os.path.realpath(os.path.join(c["worktree"], rel))
+                    if target == doc or (not os.path.exists(target) and name(rel) == name(c["rel"])):
+                        out[(c["key"], c["rel"])] = {"revoke": c["key"], "rel": c["rel"], "worktree": c["worktree"],
+                                                     "branch": c["branch"], "session": c["session"], "t": c["t"]}
+                        need.append(it)
+                        break
             if out and not record_save(rdir, list(out.values())):
-                ok = False
-    except Exception as e:
-        log({"record_error": f"revoke: {type(e).__name__}: {e}"[:200]})
-        ok = False
-    return ok
+                failed += need
+        except Exception as e:
+            log({"record_error": f"revoke: {type(e).__name__}: {e}"[:200]})
+            failed += [it for it, _ in cands]
+    return failed
 
 
 def _nonempty(path):
@@ -2867,10 +2876,27 @@ def bash_post(data):
         else:
             retry.append(e)
     never_checked(sess, gave_up, "retries used up")
+    holds = {}  # doc this command changed -> fkeys of its lines now
+
+    def docs_of(ln, first):
+        """`first` (the doc the line is recorded under) and every other doc this command changed that holds it."""
+        out, k = [first] if first else [], fkey(ln)
+        for p in ctx.get("changed", []):
+            if p not in holds:
+                t = read_text(p)
+                holds[p] = {fkey(x) for x in t.splitlines()} if t is not None else set()
+            if k in holds[p] and p not in out:
+                out.append(p)
+        return out
     # left in their docs unchecked: a saved decision they repeat there backs nothing from now on, in any session.
-    # If such a revoke could not be written, nothing in this call is backed by the record.
-    use_record = record_revoke([(e["line"], e["path"]) for e in gave_up], data.get("transcript_path", ""))
-    if not use_record:
+    # A revoke that could not be written keeps its line waiting (its doc backs nothing, the revoke is tried again)
+    # and nothing in this call is backed by the record.
+    by_line = {e["line"]: e for e in gave_up}
+    unrevoked = record_revoke([(e["line"], p) for e in gave_up for p in docs_of(e["line"], e["path"])],
+                              data.get("transcript_path", ""))
+    use_record = not unrevoked
+    if unrevoked:
+        add_pending(d, [{**by_line[ln], "path": p} for ln, p in unrevoked])
         log({"session": sess, "record_failed": "a needed revoke was not written: the record is not used in this call"})
     entry = {e["line"]: e for e in retry}
     for ln in lines:
@@ -2905,15 +2931,18 @@ def bash_post(data):
         drop_pending(d, {(entry[ln]["path"], ln) for ln in todo})
         add_pending(d, [entry[ln] for ln in todo])
         raise
-    # flagged, but already on disk: a saved decision they repeat in its own doc backs nothing from now on
-    record_revoke([(ln, entry[ln]["path"]) for ln, _ in rot], data.get("transcript_path", ""))
+    # flagged, but already on disk: a saved decision they repeat in its own doc backs nothing from now on. A revoke
+    # that could not be written keeps its line waiting under that doc.
+    unrevoked = record_revoke([(ln, p) for ln, _ in rot for p in docs_of(ln, entry[ln]["path"])],
+                              data.get("transcript_path", ""))
     drop_pending(d, {(entry[ln]["path"], ln) for ln in todo})  # judged (or left over, re-added below)
-    add_pending(d, [entry[ln] for ln in left])
+    add_pending(d, [entry[ln] for ln in left] + [{**entry[ln], "path": p, "tries": entry[ln]["tries"] + 1}
+                                                  for ln, p in unrevoked])
     if left:
         notes.append(f"decision-guard: {len(left)} line(s) not checked yet (too many, or the judge was slow); "
                      "they will be checked after your next shell command.")
     if rot:
-        rfiles = list(dict.fromkeys(entry[ln]["path"] for ln, _ in rot))
+        rfiles = list(dict.fromkeys(p for ln, _ in rot for p in docs_of(ln, entry[ln]["path"])))
         earlier = [ln for ln, _ in rot if ln in {e["line"] for e in retry}]
         shared = [ln for ln, _ in rot if kinds.get(ln) == "code"]
         return {"decision": "block", "reason": explain("shell write to " + names, rot)
