@@ -783,10 +783,13 @@ RECORD_HEADER = ("DECISIONS THE USER MADE IN EARLIER SESSIONS (each was checked 
 
 
 def record_live(entries, worktree, before=None):
-    """Entries whose line is still in its doc in this worktree, newest first. The doc is <worktree>/<rel>; if it is
-    gone, a git-tracked doc with the same file name is used. `before` maps a doc path to its text from before the
-    current command (None = can't tell, nothing in that doc counts); such a doc is never read from disk. Each doc
-    is read once, and a `before` text is only looked up when an entry needs it (it may be a lazy mapping)."""
+    """Entries whose line is still in its doc in this worktree, newest first. `entries` in record order (oldest
+    first, as record_load gives them): a saved decision with a revoke for the same key and rel after it does not
+    count (see record_revoke); one saved after the revoke does. Revokes themselves never count. The doc is
+    <worktree>/<rel>; if it is gone, a git-tracked doc with the same file name is used. `before` maps a doc path
+    to its text from before the current command (None = can't tell, nothing in that doc counts); such a doc is
+    never read from disk. Each doc is read once, and a `before` text is only looked up when an entry needs it
+    (it may be a lazy mapping)."""
     top = os.path.realpath(worktree)
     held = {os.path.realpath(k): k for k in (before or {})}  # doc path -> its key in `before`
     keys = {}  # doc path -> set of fkeys of its lines, or None when it can't be told
@@ -806,10 +809,13 @@ def record_live(entries, worktree, before=None):
         name = os.path.basename(rel)
         return [os.path.realpath(os.path.join(top, x)) for x in tracked[0] if os.path.basename(x) == name]
 
+    revoked = {(e.get("revoke"), e.get("rel")): i for i, e in enumerate(entries) if "revoke" in e}  # newest
     live = []
-    for e in entries:
+    for i, e in enumerate(entries):
+        if "revoke" in e:
+            continue
         rel, key = e.get("rel"), e.get("key") or fkey(e.get("line", ""))
-        if not rel or not key:
+        if not rel or not key or revoked.get((key, rel), -1) > i:
             continue
         path = os.path.realpath(os.path.join(top, rel))
         if path in held or os.path.isfile(path):
@@ -828,6 +834,8 @@ def record_evidence(entries, budget=RECORD_CHARS):
     (the header is not counted). "" when no entry fits."""
     out, used = [], 0
     for e in entries:
+        if "revoke" in e or not e.get("line"):
+            continue
         ln = f"USER (earlier session, {e.get('t', '')[:10]}, {e.get('rel', '')}): {e.get('line', '')}"
         if used + len(ln) + 1 > budget:
             break
@@ -836,43 +844,37 @@ def record_evidence(entries, budget=RECORD_CHARS):
     return "\n".join([RECORD_HEADER] + out) if out else ""
 
 
-FLAGGED_FILE = "flagged-keys.txt"  # in the session folder: see flagged_keys()
-
-
-def key_hash(k):
-    """Short hash of a formatting-free line (fkey)."""
-    return hashlib.sha1(k.encode("utf-8", "ignore")).hexdigest()[:24]
-
-
-def flagged_keys(d):
-    """Hashed fkeys of lines this session's shell commands left on disk although they were flagged, or never
-    checked (given up). A saved decision with one of these keys never counts in this session: its line in its doc
-    may be such a line. Empty if there are none; None if the list can't be read (then the record is not used)."""
+def record_revoke(items, transcript_path):
+    """items: [(line, doc path)] a shell write left on disk although they were flagged, or never checked. Where the
+    doc's repo record holds a saved decision with the same key at the same rel (its line now repeats there,
+    unapproved), a revoke record is appended: that saved decision stops counting, in every session, until the user
+    decides it again (a newer saved entry). Lines in other docs write nothing. Never raises; a failed write is
+    logged by record_save."""
     try:
-        with open(os.path.join(d, FLAGGED_FILE)) as f:
-            return {k.strip() for k in f if k.strip()}
-    except FileNotFoundError:
-        return set()
-    except (OSError, ValueError):
-        return None
-
-
-def add_flagged(d, lines):
-    """Add lines to the session's flagged list. Never raises (logs instead): a shell write's block must stand."""
-    if not lines:
-        return
-    try:
-        with locked(d):
-            cur = flagged_keys(d) or set()
-            keys = cur | {key_hash(fkey(ln)) for ln in lines}
-            if keys == cur:
-                return
-            tmp = os.path.join(d, f".{FLAGGED_FILE}.{os.getpid()}.tmp")
-            with open(tmp, "w") as f:
-                f.write("".join(k + "\n" for k in sorted(keys)))
-            os.replace(tmp, os.path.join(d, FLAGGED_FILE))
+        by_dir = {}
+        for ln, path in items:
+            if not path or not path.lower().endswith(DOC_EXT):
+                continue
+            rdir = record_dir(path)
+            if rdir and os.path.isfile(os.path.join(rdir, RECORD_FILE)):
+                by_dir.setdefault(rdir, []).append(
+                    record_entry(STATUS_SUFFIX.sub("", ln), path, os.path.basename(transcript_path or ""), None))
+        for rdir, cands in by_dir.items():
+            last = {}  # (key, rel) -> "saved" or "revoke", whichever came last in the record
+            for e in record_load(rdir):
+                if "revoke" in e:
+                    last[(e.get("revoke"), e.get("rel"))] = "revoke"
+                else:
+                    last[(e.get("key") or fkey(e.get("line", "")), e.get("rel"))] = "saved"
+            out = {}
+            for c in cands:
+                if last.get((c["key"], c["rel"])) == "saved":
+                    out[(c["key"], c["rel"])] = {"revoke": c["key"], "rel": c["rel"], "worktree": c["worktree"],
+                                                 "branch": c["branch"], "session": c["session"], "t": c["t"]}
+            if out:
+                record_save(rdir, list(out.values()))
     except Exception as e:
-        log({"error": f"flagged list: {e}"[:300], "dir": os.path.basename(d)})
+        log({"record_error": f"revoke: {type(e).__name__}: {e}"[:200]})
 
 
 SAME_BELOW = 0.5  # p(the short line claims more) under this: it says what its original said
@@ -942,10 +944,9 @@ def record_clear_passes(transcript_path, oks, src, rec):
         rec["record_error"] = f"save: {type(e).__name__}: {e}"[:200]
 
 
-def record_second_pass(convo, rot, src, before, start, rec, distrust=()):
+def record_second_pass(convo, rot, src, before, start, rec):
     """Blocked lines judged once more, the conversation led by the user's saved decisions whose lines are still in
-    their docs (record_live, `before` as there), except those whose key is in `distrust` (flagged_keys). Lines
-    are grouped by record and worktree. Returns (rot without
+    their docs (record_live, `before` as there). Lines are grouped by record and worktree. Returns (rot without
     the lines now OK, cost). A line passes only if every piece of it is OK. If this can't run (no time) or fails,
     the lines stay blocked: the record only ever lets lines through. Lines it lets through are not saved and not
     remembered as OK. Never raises an Exception."""
@@ -967,8 +968,7 @@ def record_second_pass(convo, rot, src, before, start, rec, distrust=()):
                 rec["record_skipped"] = "time"
                 break
             if rdir not in loaded:
-                loaded[rdir] = [e for e in record_load(rdir)
-                                if key_hash(e.get("key") or fkey(e.get("line", ""))) not in distrust]
+                loaded[rdir] = record_load(rdir)
             live = record_live(loaded[rdir], top, before)
             evidence = record_evidence(live)
             if not evidence:
@@ -1000,15 +1000,14 @@ def record_second_pass(convo, rot, src, before, start, rec, distrust=()):
     return [(ln, p) for ln, p in rot if ln not in passed], cost
 
 
-def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=None, before=None, distrust=()):
+def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=None, before=None):
     """Judge lines; a line is rot if any of its pieces is judged BLOCK. Returns (rot, cost).
     leftover=None (writes not made yet): more than MAX_LINES pieces is refused; running out of time fails open.
     leftover=a list (shell writes, already on disk): lines past the limit or the deadline are added to it unjudged.
     files: the doc paths these lines come from (cost log only).
     src: {line: its doc's absolute path}. With it, a line the user clearly decided is saved in the decision record,
     and blocked lines are judged once more with the saved decisions still in their docs (`before` as in
-    record_live), except saved decisions whose key is in `distrust` (flagged_keys). None: neither (the record is
-    not used)."""
+    record_live). None: neither (the record is not used)."""
     lines = [ln for ln in dict.fromkeys(lines) if not is_stamp(ln)]
     if not lines:
         return [], 0.0
@@ -1091,7 +1090,7 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=No
     try:  # judged: the record step (src given) can only let blocked lines through, then the run's log line
         if src is not None:
             if rot:
-                rot, rcost = record_second_pass(convo, rot, src, before, start, rec, distrust)
+                rot, rcost = record_second_pass(convo, rot, src, before, start, rec)
                 cost += rcost  # rec["cost"] already has it
                 rec.update(rot=len(rot), flagged=[ln[:240] for ln, _ in rot], secs=round(time.time() - start, 1))
             record_clear_passes(transcript_path, [(ln, probs.get(i)) for i, ln in enumerate(lines[:judged])
@@ -2825,7 +2824,6 @@ def bash_post(data):
         queued = load(d, "pending.json", [])
         if queued:
             save_json(d, "pending.json", [])
-        distrust = flagged_keys(d)
     try:
         kinds = trace(data, d, lines, src, ctx) if lines else {}
     except Exception as e:  # tracing failed: judge every line (the old behaviour), never lose them
@@ -2847,9 +2845,8 @@ def bash_post(data):
         else:
             retry.append(e)
     never_checked(sess, gave_up, "retries used up")
-    add_flagged(d, [e["line"] for e in gave_up])  # left in their docs unchecked: they back nothing from now on
-    if distrust is not None:
-        distrust |= {key_hash(fkey(e["line"])) for e in gave_up}
+    # left in their docs unchecked: a saved decision they repeat there backs nothing from now on, in any session
+    record_revoke([(e["line"], e["path"]) for e in gave_up], data.get("transcript_path", ""))
     entry = {e["line"]: e for e in retry}
     for ln in lines:
         entry.setdefault(ln, {"line": ln, "path": src.get(ln, ""), "t": now, "tries": 0})
@@ -2878,13 +2875,13 @@ def bash_post(data):
     before = Lazy(makers)
     try:
         rot, _ = find_rot(data.get("transcript_path", ""), todo, "bash: " + names, leftover=left, files=files,
-                          src={ln: entry[ln]["path"] for ln in todo} if distrust is not None else None,
-                          before=before, distrust=distrust or ())
+                          src={ln: entry[ln]["path"] for ln in todo}, before=before)
     except judge.JudgeBusy:  # turned away before judging anything: not a try, the lines keep their count
         drop_pending(d, {(entry[ln]["path"], ln) for ln in todo})
         add_pending(d, [entry[ln] for ln in todo])
         raise
-    add_flagged(d, [ln for ln, _ in rot])  # flagged, but already on disk: they back nothing from now on
+    # flagged, but already on disk: a saved decision they repeat in its own doc backs nothing from now on
+    record_revoke([(ln, entry[ln]["path"]) for ln, _ in rot], data.get("transcript_path", ""))
     drop_pending(d, {(entry[ln]["path"], ln) for ln in todo})  # judged (or left over, re-added below)
     add_pending(d, [entry[ln] for ln in left])
     if left:
@@ -3078,28 +3075,24 @@ def main():
                 print(json.dumps(out))
             return
         where, lines = lines_for_tool(tool, data.get("tool_input") or {})
-        src, before, distrust = None, None, ()
+        src = before = None
         if tool in ("Write", "Edit", "MultiEdit") and where:
             unjudged = (where, lines)  # if the judge is down, the next shell command re-checks these
             # the record: the doc on disk is still the old one. A doc holding a line still waiting for its check
-            # (written while the judge was down) backs nothing, as after a shell command; nor does a saved
-            # decision whose line this session's shell writes left in a doc flagged or unchecked.
+            # (written while the judge was down) backs nothing, as after a shell command.
             if lines and data.get("session_id"):
                 try:
                     d = session_dir(data["session_id"])
                     with _rlock(d):  # the session's lock, given up after LOCK_WAIT
-                        pend, distrust = load(d, "pending.json", []), flagged_keys(d)
-                    if distrust is None:
-                        raise ValueError("flagged list unreadable")
+                        pend = load(d, "pending.json", [])
                     before = {e["path"]: None for e in pend if isinstance(e, dict) and e.get("path")} or None
                     src = {ln: os.path.abspath(where) for ln in lines}
                 except Exception as e:  # can't tell: judged as before, without the record
                     log({"record_failed": f"session state: {type(e).__name__}: {e}"[:200],
                          "session": data["session_id"][:8]})
-                    src, before, distrust = None, None, ()
+                    src = before = None
         rot, _ = find_rot(data.get("transcript_path", ""), lines, tool,
-                          files=[where] if where and where != tool else None, src=src, before=before,
-                          distrust=distrust)
+                          files=[where] if where and where != tool else None, src=src, before=before)
         if rot:
             saved_cancel(data)
             print(json.dumps({"hookSpecificOutput": {

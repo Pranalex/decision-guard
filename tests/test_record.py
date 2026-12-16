@@ -341,10 +341,7 @@ class RecordUse(RepoCase):
         dg.SHORTENED.clear()
         dg.CLAUDE_PROJECTS = os.path.join(self.tmp, "projects")  # session logs, as Claude Code keeps them
         os.makedirs(os.path.join(dg.CLAUDE_PROJECTS, "-repo"))
-        self.tp = os.path.join(dg.CLAUDE_PROJECTS, "-repo", SID + ".jsonl")
-        with open(self.tp, "w") as f:
-            f.write(json.dumps({"type": "user", "message": {"role": "user",
-                                                            "content": "Make a short version of the long doc"}}) + "\n")
+        self.tp = self.log_for(SID)
         self.rd = dg.record_dir(self.doc("docs/plan.md"))
         self.convos, self.n = [], 0
 
@@ -353,6 +350,15 @@ class RecordUse(RepoCase):
         super().tearDown()
 
     # ---- helpers ----
+    def log_for(self, sid):
+        """The session's log (as Claude Code keeps it), started with one message from the user."""
+        tp = os.path.join(dg.CLAUDE_PROJECTS, "-repo", sid + ".jsonl")
+        if not os.path.exists(tp):
+            with open(tp, "w") as f:
+                f.write(json.dumps({"type": "user", "message": {"role": "user",
+                                                                "content": "Make a short version of the long doc"}}) + "\n")
+        return tp
+
     def fake(self, *calls):
         """judge.judge answers call k with calls[k]; a call beyond them fails the test (after it is counted)."""
         queue = list(calls)
@@ -384,13 +390,13 @@ class RecordUse(RepoCase):
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", msg], cwd=self.repo,
                        env=env, check=True, capture_output=True)
 
-    def typed(self, tool_input, name):
+    def typed(self, tool_input, name, sid=SID):
         """A tool call written into the session's log, the way Claude Code logs it before the tool runs."""
         self.n += 1
         tid = f"t{self.n}"
         ts = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-        with open(self.tp, "a") as f:
-            f.write(json.dumps({"type": "assistant", "timestamp": ts, "sessionId": SID, "message": {
+        with open(self.log_for(sid), "a") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": ts, "sessionId": sid, "message": {
                 "role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name,
                                                   "input": tool_input}]}}) + "\n")
         return tid
@@ -403,12 +409,12 @@ class RecordUse(RepoCase):
             for f in files:
                 os.utime(os.path.join(d, f), (t, t))
 
-    def run_shell(self, cmd, during=None):
+    def run_shell(self, cmd, during=None, sid=SID):
         """One shell command as Claude Code runs it, in-process: guard before, the command, guard after."""
         self.age()
-        tid = self.typed({"command": cmd}, "Bash")
-        data = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": SID, "tool_use_id": tid,
-                "cwd": self.repo, "transcript_path": self.tp, "tool_input": {"command": cmd}}
+        tid = self.typed({"command": cmd}, "Bash", sid)
+        data = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": sid, "tool_use_id": tid,
+                "cwd": self.repo, "transcript_path": self.log_for(sid), "tool_input": {"command": cmd}}
         dg.bash_pre(data)
         subprocess.run(cmd, shell=True, cwd=self.repo, check=True, capture_output=True, executable="/bin/bash")
         if during:
@@ -638,6 +644,8 @@ class RecordUse(RepoCase):
         self.fake_reads_record()
         out = self.run_shell("printf 'One door for everything\\n' >> docs/long.md")
         self.assertEqual((out or {}).get("decision"), "block")  # flagged, but the line stays on disk
+        self.assertEqual([(r["revoke"], r["rel"]) for r in dg.record_load(self.rd) if "revoke" in r],
+                         [("One door for everything", "docs/long.md")])
         out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")
         self.assertEqual((out or {}).get("decision"), "block")
 
@@ -747,6 +755,55 @@ class RecordUse(RepoCase):
             p.terminate()
             p.join()
         self.assertEqual((out or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+
+    # ---- fix round 2: revokes in the record ----
+    def test_flagged_revival_does_not_back_a_copy_in_another_session(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.write("docs/long.md", "# Long\n")  # the user changed their mind
+        self.fake_reads_record()
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/long.md")  # session A
+        self.assertEqual((out or {}).get("decision"), "block")  # flagged, stays on disk
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md", sid="othr5678")  # session B
+        self.assertEqual((out or {}).get("decision"), "block")
+
+    def test_user_deciding_again_after_a_revoke_backs_copies_again(self):
+        ln = "One door for everything"
+        self.saved_record([ln], doc="docs/long.md")
+        self.write("docs/long.md", "# Long\n")
+        self.fake_reads_record()
+        self.assertEqual((self.run_shell("printf 'One door for everything\\n' >> docs/long.md") or {}).get("decision"),
+                         "block")
+        self.fake([("OK", .05, CLEAR)])  # the user decides it again: a clear pass in the same doc
+        rot, _ = dg.find_rot(self.tp, [ln], "Write", src={ln: self.doc("docs/long.md")})
+        self.assertEqual((rot, self.last_log()["record_saved"]), ([], 1))
+        self.assertEqual(len(dg.record_live(dg.record_load(self.rd), self.repo)), 1)
+        dg.OK_FILE[0] = None  # judged for real below, not skipped as already OK
+        self.fake_reads_record()
+        self.convos = []
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")
+        self.assertIsNone(out)
+        self.assertTrue(any(HEADER in c for c in self.convos))
+
+    def test_flagged_copy_in_a_doc_without_its_saved_entry_writes_no_revoke(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.fake([BLOCKED, BLOCKED], [BLOCKED, BLOCKED])  # flagged, even with the record shown
+        out = self.run_shell("printf 'One door for everything\\nTwo doors for the staff\\n' >> docs/short.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+        self.assertEqual([r for r in dg.record_load(self.rd) if "revoke" in r], [])
+        self.assertEqual(len(dg.record_live(dg.record_load(self.rd), self.repo)), 1)
+
+    def test_revoke_drops_only_older_entries_at_the_same_rel(self):
+        self.write("docs/long.md", "One door for everything\n")
+        self.write("docs/notes.md", "One door for everything\n")
+        saved = lambda rel: dg.record_entry("One door for everything", self.doc(rel), "s", .95)
+        revoke = lambda rel: {"revoke": "One door for everything", "rel": rel, "t": "2026-12-16T10:00:00"}
+        live = lambda es: sorted(e["rel"] for e in dg.record_live(es, self.repo))
+        self.assertEqual(live([saved("docs/long.md"), saved("docs/notes.md"), revoke("docs/long.md")]),
+                         ["docs/notes.md"])
+        self.assertEqual(live([saved("docs/long.md"), revoke("docs/long.md"), saved("docs/long.md")]),
+                         ["docs/long.md"])
+        self.assertEqual(dg.record_evidence([revoke("docs/long.md")]), "")
 
 
 if __name__ == "__main__":
