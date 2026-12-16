@@ -18,6 +18,7 @@ Hook events (see settings.json):
 Fails open (with a visible warning) if the model can't be reached.
 """
 import fcntl, hashlib, json, os, re, shutil, sys, tempfile, time
+from collections.abc import Mapping
 from html.parser import HTMLParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -755,6 +756,23 @@ def record_save(rdir, entries):
             pass
 
 
+class Lazy(Mapping):
+    """A mapping whose values are made by a function on first lookup (then kept)."""
+    def __init__(self, makers):
+        self.makers, self.made = makers, {}
+
+    def __getitem__(self, k):
+        if k not in self.made:
+            self.made[k] = self.makers[k]()
+        return self.made[k]
+
+    def __iter__(self):
+        return iter(self.makers)
+
+    def __len__(self):
+        return len(self.makers)
+
+
 RECORD_CHARS = 12000  # most characters of saved decisions shown to the judge
 RECORD_MOVE_SECONDS = 1.5  # most time spent following moved docs in one record_live call
 RECORD_HEADER = ("DECISIONS THE USER MADE IN EARLIER SESSIONS (each was checked against the user's own words when "
@@ -766,16 +784,16 @@ def record_live(entries, worktree, before=None):
     """Entries whose line is still in its doc in this worktree, newest first. The doc is <worktree>/<rel>; if it is
     gone, a git-tracked doc with the same file name is used. `before` maps a doc path to its text from before the
     current command (None = can't tell, nothing in that doc counts); such a doc is never read from disk. Each doc
-    is read once."""
+    is read once, and a `before` text is only looked up when an entry needs it (it may be a lazy mapping)."""
     top = os.path.realpath(worktree)
-    held = {os.path.realpath(k): v for k, v in (before or {}).items()}
+    held = {os.path.realpath(k): k for k in (before or {})}  # doc path -> its key in `before`
     keys = {}  # doc path -> set of fkeys of its lines, or None when it can't be told
     deadline = time.monotonic() + RECORD_MOVE_SECONDS
     tracked = []  # git-tracked docs, listed on first need
 
     def keys_of(path):
         if path not in keys:
-            text = held[path] if path in held else (read_text(path) if os.path.isfile(path) else None)
+            text = before[held[path]] if path in held else (read_text(path) if os.path.isfile(path) else None)
             keys[path] = None if text is None else {fkey(x) for x in text.splitlines()}
         return keys[path]
 
@@ -843,11 +861,110 @@ def same_when_shortened(lines, mark, where, files, transcript_path):
     return lines, cost
 
 
-def find_rot(transcript_path, lines, where="", leftover=None, files=None):
+RECORD_PASS_SECONDS = 10  # the second pass (blocked lines judged with the record) needs this long left
+RECORD_SAVE_SECONDS = 5   # saving clear passes is skipped with less time left: the hook's answer comes first
+
+
+def _time_left(start):
+    return min(JUDGE_SECONDS - (time.time() - start), HOOK_T0 + HOOK_SECONDS - time.time())
+
+
+def _is_clear(probs):
+    """The judge's answers for every piece of a line say: it claims a choice, is not labeled as open, and the
+    user clearly said it. A close call, a labeled line or a fact is not."""
+    return bool(probs) and all(isinstance(p, dict) and p.get("claim", 0) >= 0.5 and p.get("labeled", 1) < 0.5
+                               and p.get("user_said", 0) >= CLEAR_USER_SAID for p in probs)
+
+
+def record_clear_passes(transcript_path, oks, src, rec):
+    """Save lines the first pass let through because the user clearly decided them. oks: [(line, probs of each
+    of its pieces)]. Only docs (DOC_EXT) inside git. Never raises: saving can't change a verdict."""
+    rec["record_saved"] = 0
+    try:
+        if HOOK_T0 + HOOK_SECONDS - time.time() < RECORD_SAVE_SECONDS:
+            rec["record_save_skipped"] = "time"
+            return
+        by_dir = {}
+        for ln, probs in oks:
+            path = src.get(ln)
+            if not path or not path.lower().endswith(DOC_EXT) or not _is_clear(probs):
+                continue
+            rdir = record_dir(path)
+            if rdir:
+                by_dir.setdefault(rdir, []).append(record_entry(
+                    STATUS_SUFFIX.sub("", ln), path, os.path.basename(transcript_path),
+                    min(p["user_said"] for p in probs)))
+        for rdir, entries in by_dir.items():
+            record_save(rdir, entries)
+            rec["record_saved"] += len(entries)
+    except Exception as e:
+        rec["record_error"] = f"save: {type(e).__name__}: {e}"[:200]
+
+
+def record_second_pass(convo, rot, src, before, start, rec):
+    """Blocked lines judged once more, the conversation led by the user's saved decisions whose lines are still in
+    their docs (record_live, `before` as there). Lines are grouped by record and worktree. Returns (rot without
+    the lines now OK, cost). A line passes only if every piece of it is OK. If this can't run (no time) or fails,
+    the lines stay blocked: the record only ever lets lines through. Lines it lets through are not saved and not
+    remembered as OK. Never raises an Exception."""
+    rec.update(record_live=0, record_pass=0)
+    passed, cost = set(), 0.0
+    try:
+        groups = {}
+        for ln, _ in rot:
+            path = src.get(ln)
+            rdir = record_dir(path) if path else None
+            if not rdir or not os.path.isfile(os.path.join(rdir, RECORD_FILE)):
+                continue  # no saved decisions: nothing to show the judge
+            top = _record_where(_existing_folder(path))[0]
+            if top:
+                groups.setdefault((rdir, top), []).append(ln)
+        loaded = {}
+        for (rdir, top), group in groups.items():
+            if _time_left(start) < RECORD_PASS_SECONDS:
+                rec["record_skipped"] = "time"
+                break
+            if rdir not in loaded:
+                loaded[rdir] = record_load(rdir)
+            live = record_live(loaded[rdir], top, before)
+            evidence = record_evidence(live)
+            if not evidence:
+                continue
+            rec["record_live"] += len(live)
+            items = [(ln, pc) for ln in group for pc in pieces(judge.redact(ln))]
+            bad, done = set(), True
+            for b in range(0, len(items), LINES_PER_CALL):
+                left = _time_left(start)
+                if left < RECORD_PASS_SECONDS:
+                    rec["record_skipped"], done = "time", False
+                    break
+                batch = items[b:b + LINES_PER_CALL]
+                res, c, used = judge.judge_any(evidence + "\n\n" + convo, [pc for _, pc in batch], model=MODEL,
+                                               backup=BACKUP_MODEL, batched=True, timeout=left)
+                cost += c
+                rec["calls"] += 1
+                if used != MODEL:
+                    rec["backup_calls"], rec["backup_model"] = rec.get("backup_calls", 0) + 1, BACKUP_MODEL
+                if len(res) != len(batch):
+                    raise judge.ContentRejected("judge answer missing or incomplete")
+                bad |= {ln for (ln, _), r in zip(batch, res) if r[0] != "OK"}
+            if not done:
+                break
+            passed |= set(group) - bad
+    except Exception as e:  # judge down, busy, refused, or a fault here: the lines stay blocked
+        rec["record_failed"] = f"{type(e).__name__}: {e}"[:200]
+    rec["record_pass"] = len(passed)
+    return [(ln, p) for ln, p in rot if ln not in passed], cost
+
+
+def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=None, before=None):
     """Judge lines; a line is rot if any of its pieces is judged BLOCK. Returns (rot, cost).
     leftover=None (writes not made yet): more than MAX_LINES pieces is refused; running out of time fails open.
     leftover=a list (shell writes, already on disk): lines past the limit or the deadline are added to it unjudged.
-    files: the doc paths these lines come from (cost log only)."""
+    files: the doc paths these lines come from (cost log only).
+    src: {line: its doc's absolute path}. With it, a line the user clearly decided is saved in the decision record,
+    and blocked lines are judged once more with the saved decisions still in their docs (`before` as in
+    record_live). None: neither (the record is not used)."""
     lines = [ln for ln in dict.fromkeys(lines) if not is_stamp(ln)]
     if not lines:
         return [], 0.0
@@ -877,9 +994,10 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
                                         "Write the document in smaller pieces.")
         items = [x for x in items if x[0] < done]
     start, flagged, cost, calls, failed, busy, by_backup = time.time(), {}, 0.0, 0, None, None, 0
+    probs = {}  # line index -> the judge's answers for each of its pieces (None: the judge gave none)
     try:
         for b in range(0, len(items), LINES_PER_CALL):
-            left = min(JUDGE_SECONDS - (time.time() - start), HOOK_T0 + HOOK_SECONDS - time.time())
+            left = _time_left(start)
             if left < 5:
                 if leftover is None:  # the judge works (earlier calls answered): the write is too big to check in time
                     raise judge.ContentRejected(f"only part of this write could be judged in {JUDGE_SECONDS}s; "
@@ -889,7 +1007,7 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
             batch = items[b:b + LINES_PER_CALL]
             try:
                 res, c, used = judge.judge_any(convo, [pc for _, pc in batch], model=MODEL, backup=BACKUP_MODEL,
-                                               batched=True, timeout=left)
+                                               batched=True, timeout=left, detail=True)
             except judge.JudgeBusy as e:
                 # the service turned us away partway: an outage, not the content's size. Keep what was judged:
                 # flagged lines are still reported; the rest waits (shell writes) or the write is let through
@@ -904,9 +1022,10 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
                                                 "write it in smaller pieces")
                 raise
             cost, calls, by_backup = cost + c, calls + 1, by_backup + (used != MODEL)
-            for (i, _), (v, p) in zip(batch, res):
-                if v == "BLOCK":
-                    flagged[i] = max(flagged.get(i, 0), p)
+            for (i, _), r in zip(batch, res):  # (verdict, p) or, with the judge's answers, (verdict, p, probs)
+                if r[0] == "BLOCK":
+                    flagged[i] = max(flagged.get(i, 0), r[1])
+                probs.setdefault(i, []).append(r[2] if len(r) > 2 else None)
     except BaseException as e:  # incl. the hook being killed: the log must not claim lines were judged
         failed = f"{type(e).__name__}: {e}"[:200]
         raise
@@ -921,10 +1040,21 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None):
                **({"unjudged": len(lines) - judged} if judged < len(lines) else {}),
                **({"failed": failed} if failed else {}), **({"busy": busy} if busy else {}),
                **({"backup_calls": by_backup, "backup_model": BACKUP_MODEL} if by_backup else {})}
-        if failed is None or calls:  # nothing paid and nothing judged: the error log line covers it
+        if failed is not None and calls:  # nothing paid and nothing judged: the error log line covers it
             log(rec)
         if failed is None:
             remember_ok(mark, [ln for i, ln in enumerate(lines[:judged]) if i not in flagged])
+    try:  # judged: the record step (src given) can only let blocked lines through, then the run's log line
+        if src is not None:
+            if rot:
+                rot, rcost = record_second_pass(convo, rot, src, before, start, rec)
+                cost += rcost
+                rec.update(cost=cost, rot=len(rot), flagged=[ln[:240] for ln, _ in rot],
+                           secs=round(time.time() - start, 1))
+            record_clear_passes(transcript_path, [(ln, probs.get(i)) for i, ln in enumerate(lines[:judged])
+                                                  if i not in flagged], src, rec)
+    finally:
+        log(rec)
     if leftover is not None:
         leftover += lines[done:]
     return rot, cost + ccost
@@ -2689,8 +2819,19 @@ def bash_post(data):
     left = []
     # saved first, as one more try: if judging fails or the hook is killed, the next command still has them
     add_pending(d, [{**entry[ln], "tries": entry[ln]["tries"] + 1} for ln in todo])
+    # the record counts a saved decision only if its line was in its doc before this command: the docs of the
+    # lines judged are read as they were before it; other docs it changed count only lines they held both before
+    # and after it. A doc holding a line still waiting for its check (written by an earlier command while the
+    # judge was down) backs nothing. Texts are read only if a saved decision needs them.
+    def was(p):
+        return get_blob(ctx["before"][p]) if p in ctx["before"] else None
+    makers = {p: (lambda p=p: kept_lines(was(p), read_text(p))) for p in ctx.get("changed", []) if p}
+    makers.update({p: (lambda p=p: was(p)) for p in files if p})
+    makers.update({e["path"]: (lambda: None) for e in retry + gave_up})
+    before = Lazy(makers)
     try:
-        rot, _ = find_rot(data.get("transcript_path", ""), todo, "bash: " + names, leftover=left, files=files)
+        rot, _ = find_rot(data.get("transcript_path", ""), todo, "bash: " + names, leftover=left, files=files,
+                          src={ln: entry[ln]["path"] for ln in todo}, before=before)
     except judge.JudgeBusy:  # turned away before judging anything: not a try, the lines keep their count
         drop_pending(d, {(entry[ln]["path"], ln) for ln in todo})
         add_pending(d, [entry[ln] for ln in todo])
@@ -2718,6 +2859,14 @@ def bash_post(data):
                    "flagged and let the user decide.\n" if shared else "")
                 + ("\n" + "\n".join(notes) if notes else "")}
     return {"systemMessage": "\n".join(notes)} if notes else None
+
+
+def kept_lines(old, new):
+    """The lines of `old` whose words are still in `new`; None if either is unknown."""
+    if old is None or new is None:
+        return None
+    keep = {fkey(x) for x in new.splitlines()}
+    return "\n".join(x for x in old.splitlines() if fkey(x) in keep)
 
 
 def moved_from(p, before):
@@ -2753,10 +2902,12 @@ def bash_post_diff(d, cwd, cmd, tid, data=None):
     cmds = [c for c in [cmd] + [v.get("cmd", "") for v in inflight.values()] if c]  # siblings may have made it
     gfiles, git_deadline, from_git = {}, time.time() + TRACE_SECONDS, []
     found = scan(roots, cmd)
+    changed = []  # docs changed or made since the copy taken before this command (or found for the first time)
     for p, meta in found.items():
         rec = idx.get(p)
         if rec and rec[:2] == meta:
             continue
+        changed.append(p)
         g = git_root(os.path.dirname(p)) if meta[0] >= since - 1 else None
         if g:
             if g not in gfiles:
@@ -2833,7 +2984,7 @@ def bash_post_diff(d, cwd, cmd, tid, data=None):
             except OSError:
                 pass
     ctx = {"since": since, "t": me["t"], "cmds": cmds, "git": git, "before": before, "made": made,
-           "paths": list(found)}
+           "paths": list(found), "changed": changed}
     return lines, src, since, ctx
 
 
@@ -2878,10 +3029,20 @@ def main():
                 print(json.dumps(out))
             return
         where, lines = lines_for_tool(tool, data.get("tool_input") or {})
+        src = before = None
         if tool in ("Write", "Edit", "MultiEdit") and where:
             unjudged = (where, lines)  # if the judge is down, the next shell command re-checks these
+            # the record: the doc on disk is still the old one. A doc holding a line still waiting for its check
+            # (written while the judge was down) backs nothing, as after a shell command.
+            src = {ln: os.path.abspath(where) for ln in lines}
+            if lines and data.get("session_id"):
+                try:
+                    pend = load(session_dir(data["session_id"]), "pending.json", [])
+                    before = {e["path"]: None for e in pend if isinstance(e, dict) and e.get("path")} or None
+                except OSError:
+                    src = None  # can't tell which docs hold unchecked lines: the record is not used this time
         rot, _ = find_rot(data.get("transcript_path", ""), lines, tool,
-                          files=[where] if where and where != tool else None)
+                          files=[where] if where and where != tool else None, src=src, before=before)
         if rot:
             saved_cancel(data)
             print(json.dumps({"hookSpecificOutput": {

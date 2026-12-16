@@ -31,7 +31,7 @@ class Trace(unittest.TestCase):
         self.repo = os.path.join(self.tmp, "repo")
         os.makedirs(self.repo)
         self.judged, self.n = [], 0
-        def fake_find_rot(tp, lines, where="", leftover=None, files=None):
+        def fake_find_rot(tp, lines, where="", leftover=None, files=None, **kw):  # kw: src, before (the record)
             self.judged += lines
             return [(l, 0.9) for l in lines], 0.0
         dg.find_rot = fake_find_rot

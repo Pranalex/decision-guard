@@ -4,7 +4,7 @@
 The judge call is replaced by a fake, so nothing is sent anywhere.
 Run: python3 tests/test_record.py
 """
-import glob, time, multiprocessing, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, datetime, glob, io, json, time, multiprocessing, os, shutil, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("DECISION_GUARD_JUDGE_TEMP", "1")  # test repos live in temp folders
@@ -79,7 +79,8 @@ def git(*args, cwd):
     subprocess.run(["git"] + list(args), cwd=cwd, check=True, capture_output=True)
 
 
-class RecordStorage(unittest.TestCase):
+class RepoCase(unittest.TestCase):
+    """A temp git repo (docs/ in it) and the guard's state in a temp folder. Helpers only, no tests."""
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.old_state = dg.STATE
@@ -130,6 +131,8 @@ class RecordStorage(unittest.TestCase):
         dg.record_save(rd, [dg.record_entry(x, self.doc("docs/plan.md"), "abcdef123456", .95) for x in lines])
         return rd
 
+
+class RecordStorage(RepoCase):
     def test_worktrees_share_one_record(self):
         wt = self.add_worktree("feature")
         self.assertEqual(dg.record_dir(self.doc("docs/plan.md")), dg.record_dir(os.path.join(wt, "docs/plan.md")))
@@ -315,6 +318,317 @@ class RecordStorage(unittest.TestCase):
                                   "t": "2026-12-08T10:00:00"}])
         self.assertIn("USER (earlier session, 2026-12-08, docs/plan.md): One door for everything", ev)
         self.assertEqual(dg.record_evidence([]), "")
+
+
+
+SID = "sess1234"
+HEADER = "DECISIONS THE USER MADE IN EARLIER SESSIONS"
+BLOCKED = ("BLOCK", .9, {"claim": .9, "labeled": .0, "user_said": .1})
+CLEAR = {"claim": .9, "labeled": .02, "user_said": .95}
+OLD_DATE = "2026-01-01T00:00:00"
+
+
+class RecordUse(RepoCase):
+    """Clear passes are saved; blocked lines are judged once more with the saved decisions still in their docs.
+    The judge is a fake that keeps each call's conversation."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved = (dg.HOOK_T0, dg.CLAUDE_PROJECTS, dg.BACKUP_MODEL, dg.OK_FILE[0], judge.judge, judge.BUSY_FILE)
+        dg.HOOK_T0 = time.time()
+        dg.BACKUP_MODEL = None
+        dg.OK_FILE[0] = os.path.join(self.tmp, "judged-ok.txt")  # so "not remembered as OK" means something
+        dg.SHORTENED.clear()
+        dg.CLAUDE_PROJECTS = os.path.join(self.tmp, "projects")  # session logs, as Claude Code keeps them
+        os.makedirs(os.path.join(dg.CLAUDE_PROJECTS, "-repo"))
+        self.tp = os.path.join(dg.CLAUDE_PROJECTS, "-repo", SID + ".jsonl")
+        with open(self.tp, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user",
+                                                            "content": "Make a short version of the long doc"}}) + "\n")
+        self.rd = dg.record_dir(self.doc("docs/plan.md"))
+        self.convos, self.n = [], 0
+
+    def tearDown(self):
+        (dg.HOOK_T0, dg.CLAUDE_PROJECTS, dg.BACKUP_MODEL, dg.OK_FILE[0], judge.judge, judge.BUSY_FILE) = self.saved
+        super().tearDown()
+
+    # ---- helpers ----
+    def fake(self, *calls):
+        """judge.judge answers call k with calls[k]; a call beyond them fails the test (after it is counted)."""
+        queue = list(calls)
+
+        def judge_fake(convo, lines, **k):
+            self.convos.append(convo)
+            if not queue:
+                raise AssertionError("judge called more often than expected")
+            return list(queue.pop(0)), 0.001
+        judge.judge = judge_fake
+
+    def fake_reads_record(self):
+        """A judge that lets every line through when the conversation holds saved decisions, and blocks it
+        otherwise: a saved decision that wrongly counts makes the line pass."""
+        def judge_fake(convo, lines, **k):
+            self.convos.append(convo)
+            return [("OK", .1, CLEAR) if HEADER in convo else BLOCKED for _ in lines], 0.001
+        judge.judge = judge_fake
+
+    def logs(self):
+        with open(os.path.join(dg.STATE, "log.jsonl")) as f:
+            return [json.loads(x) for x in f]
+
+    def last_log(self):
+        return [r for r in self.logs() if "lines" in r][-1]
+
+    def commit_old(self, msg):
+        env = {**os.environ, "GIT_AUTHOR_DATE": OLD_DATE, "GIT_COMMITTER_DATE": OLD_DATE}
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", msg], cwd=self.repo,
+                       env=env, check=True, capture_output=True)
+
+    def typed(self, tool_input, name):
+        """A tool call written into the session's log, the way Claude Code logs it before the tool runs."""
+        self.n += 1
+        tid = f"t{self.n}"
+        ts = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        with open(self.tp, "a") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": ts, "sessionId": SID, "message": {
+                "role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name,
+                                                  "input": tool_input}]}}) + "\n")
+        return tid
+
+    def age(self):
+        """Every file the test wrote looks old: there before the session's command started."""
+        t = time.time() - 300
+        for d, dirs, files in os.walk(self.repo):
+            dirs[:] = [x for x in dirs if x != ".git"]
+            for f in files:
+                os.utime(os.path.join(d, f), (t, t))
+
+    def run_shell(self, cmd, during=None):
+        """One shell command as Claude Code runs it, in-process: guard before, the command, guard after."""
+        self.age()
+        tid = self.typed({"command": cmd}, "Bash")
+        data = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": SID, "tool_use_id": tid,
+                "cwd": self.repo, "transcript_path": self.tp, "tool_input": {"command": cmd}}
+        dg.bash_pre(data)
+        subprocess.run(cmd, shell=True, cwd=self.repo, check=True, capture_output=True, executable="/bin/bash")
+        if during:
+            during()
+        return dg.bash_post({**data, "hook_event_name": "PostToolUse"})
+
+    def run_hook(self, event, tool, ti):
+        """The hook's main() in-process, as Claude Code calls it. Its answer, or None."""
+        tid = self.typed(ti, tool)
+        data = {"hook_event_name": event, "tool_name": tool, "session_id": SID, "tool_use_id": tid,
+                "cwd": self.repo, "transcript_path": self.tp, "tool_input": ti}
+        buf, real = io.StringIO(), sys.stdin
+        sys.stdin = io.StringIO(json.dumps(data))
+        try:
+            with contextlib.redirect_stdout(buf):
+                dg.main()
+        finally:
+            sys.stdin = real
+        out = buf.getvalue().strip()
+        return json.loads(out.splitlines()[-1]) if out else None
+
+    def add_pending(self, rel, line):
+        """A line an earlier command wrote while the judge was down: waiting for its check."""
+        dg.add_pending(dg.session_dir(SID), [{"line": line, "path": self.doc(rel), "t": time.time(), "tries": 1}])
+
+    # ---- saving clear passes ----
+    def test_clear_pass_is_saved(self):
+        self.fake([("OK", .05, CLEAR)])
+        dg.find_rot(self.tp, ["One door for everything"], "Write", src={"One door for everything": self.doc("docs/plan.md")})
+        saved = dg.record_load(self.rd)
+        self.assertEqual([e["line"] for e in saved], ["One door for everything"])
+        self.assertEqual((saved[0]["rel"], saved[0]["session"]), ("docs/plan.md", SID))
+        self.assertEqual(self.last_log()["record_saved"], 1)
+
+    def test_close_calls_labels_and_facts_not_saved(self):
+        for ln, probs in (("One door for everything", {"claim": .9, "labeled": .02, "user_said": .7}),
+                          ("Two doors for the staff", {"claim": .9, "labeled": .9, "user_said": .95}),
+                          ("Three doors in the hall", {"claim": .2, "labeled": .02, "user_said": .95})):
+            self.fake([("OK", .05, probs)])
+            dg.find_rot(self.tp, [ln], "Write", src={ln: self.doc("docs/plan.md")})
+        self.assertEqual(len(self.convos), 3)  # each one was judged, none skipped as already OK
+        self.assertEqual(dg.record_load(self.rd), [])
+
+    def test_nothing_saved_without_src_or_outside_docs_or_git(self):
+        ln = "One door for everything"
+        for src in (None, {ln: self.doc("docs/plan.py")}, {ln: os.path.join(self.plain_dir, "plan.md")}):
+            dg.OK_FILE[0] = None
+            self.fake([("OK", .05, CLEAR)])
+            dg.find_rot(self.tp, [ln], "Write", src=src)
+        self.assertEqual(dg.record_load(self.rd), [])
+        self.assertNotIn("record_saved", self.logs()[0])  # no src: the log line is as before
+
+    def test_judge_without_details_saves_nothing(self):
+        self.fake([("OK", .05)])  # older fakes and judges give (verdict, p) only
+        rot, _ = dg.find_rot(self.tp, ["One door for everything"], "Write",
+                             src={"One door for everything": self.doc("docs/plan.md")})
+        self.assertEqual((rot, dg.record_load(self.rd)), ([], []))
+
+    def test_long_line_saved_only_if_every_piece_is_clear(self):
+        long = " ".join(f"Sentence {i} says the hall has one door for everything." for i in range(40))
+        self.assertGreater(len(dg.pieces(long)), 1)
+        n = len(dg.pieces(long))
+        self.fake([("OK", .05, CLEAR)] * (n - 1) + [("OK", .05, {"claim": .9, "labeled": .02, "user_said": .5})])
+        dg.find_rot(self.tp, [long], "Write", src={long: self.doc("docs/plan.md")})
+        self.assertEqual(dg.record_load(self.rd), [])
+
+    # ---- blocked lines judged again with the record ----
+    def test_blocked_line_backed_by_record_passes_and_is_not_saved(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.fake([BLOCKED], [("OK", .1, {"claim": .9, "labeled": .0, "user_said": .95})])
+        rot, _ = dg.find_rot(self.tp, ["One door for everything"], "Write",
+                             src={"One door for everything": self.doc("docs/short.md")})
+        self.assertEqual(rot, [])
+        self.assertNotIn(HEADER, self.convos[0])
+        self.assertIn(HEADER, self.convos[1])
+        self.assertIn("USER (earlier session, ", self.convos[1])
+        self.assertEqual(len(dg.record_load(self.rd)), 1)  # the copy is not saved
+        self.assertFalse(dg.judged_ok(dg.user_mark(dg.conversation(self.tp))))
+        r = self.last_log()
+        self.assertEqual((r["record_live"], r["record_pass"], r["record_saved"], r["calls"], r["rot"]),
+                         (1, 1, 0, 2, 0))
+
+    def test_no_second_call_without_live_entries(self):
+        self.fake([BLOCKED])
+        rot, _ = dg.find_rot(self.tp, ["Two doors"], "Write", src={"Two doors": self.doc("docs/short.md")})
+        self.assertEqual((len(rot), len(self.convos)), (1, 1))
+
+    def test_no_second_call_when_the_saved_line_left_its_doc(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.write("docs/long.md", "# Long\n")  # the user changed their mind
+        self.fake([BLOCKED])
+        rot, _ = dg.find_rot(self.tp, ["One door for everything"], "Write",
+                             src={"One door for everything": self.doc("docs/short.md")})
+        self.assertEqual((len(rot), len(self.convos)), (1, 1))
+
+    def test_second_pass_skipped_when_time_is_short(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        dg.HOOK_T0 = time.time() - dg.HOOK_SECONDS + 8  # enough for the first pass (5 s), not the second (10 s)
+        self.fake([BLOCKED])
+        rot, _ = dg.find_rot(self.tp, ["One door for everything"], "Write",
+                             src={"One door for everything": self.doc("docs/short.md")})
+        self.assertEqual((len(rot), len(self.convos)), (1, 1))
+        self.assertEqual(self.last_log()["record_skipped"], "time")
+
+    def test_second_pass_failure_keeps_lines_blocked(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        ln = "One door for everything"
+        for err in (judge.JudgeUnavailable("network down"), judge.JudgeBusy("HTTP 429"),
+                    judge.ContentRejected("HTTP 413: too big")):
+            calls = [0]
+
+            def judge_fake(convo, lines, **k):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise err
+                return [BLOCKED for _ in lines], 0.001
+            judge.judge = judge_fake
+            rot, _ = dg.find_rot(self.tp, [ln], "Write", src={ln: self.doc("docs/short.md")})
+            self.assertEqual(([x for x, _ in rot], calls[0]), ([ln], 2), type(err).__name__)
+            self.assertIn(type(err).__name__, self.last_log()["record_failed"])
+
+    def test_record_error_keeps_lines_blocked(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        real = dg.record_live
+
+        def broken(*a, **k):
+            raise RuntimeError("bug")
+        dg.record_live = broken
+        try:
+            self.fake([BLOCKED])
+            rot, _ = dg.find_rot(self.tp, ["One door for everything"], "Write",
+                                 src={"One door for everything": self.doc("docs/short.md")})
+        finally:
+            dg.record_live = real
+        self.assertEqual(len(rot), 1)
+        self.assertIn("bug", self.last_log()["record_failed"])
+
+    def test_long_line_passes_only_if_every_piece_passes(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        long = " ".join(f"Sentence {i} says the hall has one door for everything." for i in range(40))
+        n = len(dg.pieces(long))
+        self.fake([BLOCKED] * n, [("OK", .1, CLEAR)] * (n - 1) + [BLOCKED])
+        rot, _ = dg.find_rot(self.tp, [long], "Write", src={long: self.doc("docs/short.md")})
+        self.assertEqual(len(rot), 1)
+        self.assertEqual(len(self.convos), 2)
+
+    def test_lines_without_src_stay_blocked(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.fake_reads_record()
+        rot, _ = dg.find_rot(self.tp, ["One door for everything", "Two doors"], "Write",
+                             src={"One door for everything": self.doc("docs/short.md")})
+        self.assertEqual([x for x, _ in rot], ["Two doors"])
+
+    # ---- through the hook ----
+    def test_write_copying_a_live_decision_passes(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.fake_reads_record()
+        out = self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/short.md"),
+                                                    "content": "One door for everything\n"})
+        self.assertIsNone(out)
+        self.assertEqual(len(self.convos), 2)
+
+    def test_write_beside_a_waiting_line_in_the_backing_doc_is_denied(self):
+        # the doc's copy of the line was written while the judge was down: it can't back anything yet
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.add_pending("docs/long.md", "One door for everything")
+        self.fake_reads_record()
+        out = self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/short.md"),
+                                                    "content": "One door for everything\n"})
+        self.assertEqual((out or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+    def test_unreadable_waiting_list_keeps_the_write_denied(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.add_pending("docs/notes.md", "Two doors")
+        pend = os.path.join(dg.session_dir(SID), "pending.json")
+        os.chmod(pend, 0)
+        self.fake_reads_record()
+        try:
+            out = self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/short.md"),
+                                                        "content": "One door for everything\n"})
+        finally:
+            os.chmod(pend, 0o600)
+        self.assertEqual((out or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+        self.assertEqual(len(self.convos), 1)  # the record was not used
+
+    def test_shell_copy_of_a_live_decision_passes(self):
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.fake_reads_record()
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/short.md")
+        self.assertIsNone(out)
+        self.assertTrue(any(HEADER in c for c in self.convos))
+
+    def test_shell_write_reviving_a_deleted_decision_stays_blocked(self):
+        # hook-level: bash_pre, then the command writes the line back into docs/long.md, then bash_post
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.write("docs/long.md", "# Long\n")          # the user changed their mind; the line was deleted
+        self.fake_reads_record()
+        out = self.run_shell("printf 'One door for everything\\n' >> docs/long.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+
+    def test_waiting_line_in_same_doc_as_its_record_entry_stays_blocked(self):
+        # a line from an earlier command, judged now, in the doc that also backs it
+        self.saved_record(["One door for everything"], doc="docs/long.md")
+        self.add_pending("docs/long.md", "One door for everything")
+        self.fake_reads_record()
+        out = self.run_shell("true")
+        self.assertEqual((out or {}).get("decision"), "block")
+
+    def test_shell_restoring_a_deleted_decision_in_another_doc_does_not_back_a_copy(self):
+        # the restored line is old text from git (not judged), but it was not in its doc before the command
+        self.write("docs/long.md", "# Long\nOne door for everything\n")
+        self.git("add", "docs/long.md")
+        self.commit_old("long")  # long before this session: the trace counts it as git history, not judged
+        dg.record_save(self.rd, [dg.record_entry("One door for everything", self.doc("docs/long.md"), "abcdef12", .95)])
+        self.write("docs/long.md", "# Long\n")  # the user changed their mind
+        self.commit_old("drop the door line")
+        self.fake_reads_record()
+        out = self.run_shell("git checkout -q HEAD~1 -- docs/long.md && "
+                             "printf 'One door for everything\\n' >> docs/short.md")
+        self.assertEqual((out or {}).get("decision"), "block")
 
 
 if __name__ == "__main__":
