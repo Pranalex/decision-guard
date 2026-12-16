@@ -189,6 +189,14 @@ def questions_for(line, prefix=""):
     }
 
 
+def combine_probs(answers, prefix=""):
+    """The judge's p(yes) that a line claims a choice, is labeled as not decided, and was said by the user."""
+    def p(name):
+        a = answers.get(prefix + name) or {}
+        return (a.get("probabilities") or {}).get("yes", 0)
+    return {"claim": p("claims_choice"), "labeled": p("labeled"), "user_said": p("user_said")}
+
+
 def combine(answers, prefix=""):
     """BLOCK only if the line claims a choice AND (the direct verdict says BLOCK, or the split pair says neither labeled nor user-said).
     Returns (verdict, p_block)."""
@@ -203,15 +211,15 @@ def combine(answers, prefix=""):
     return ("BLOCK" if blocked else "OK"), p_block
 
 
-def judge_any(conversation, lines, model=DEFAULT_MODEL, backup=None, batched=True, timeout=120):
+def judge_any(conversation, lines, model=DEFAULT_MODEL, backup=None, batched=True, timeout=120, detail=False):
     """judge() with the main model; if it is busy, down or unreachable (never when it refused the content), the same
     lines go to the backup model. Returns (results, cost, model that answered)."""
     if not backup or backup == model:
-        return judge(conversation, lines, model=model, batched=batched, timeout=timeout) + (model,)
+        return judge(conversation, lines, model=model, batched=batched, timeout=timeout, detail=detail) + (model,)
     t0 = time.time()
     room = min(BACKUP_MAX_SECONDS, timeout * BACKUP_SHARE)
     try:
-        return judge(conversation, lines, model=model, batched=batched, timeout=timeout - room) + (model,)
+        return judge(conversation, lines, model=model, batched=batched, timeout=timeout - room, detail=detail) + (model,)
     except JudgeOverBudget:
         raise  # same key: the backup is refused too
     except JudgeUnavailable as e:
@@ -222,7 +230,7 @@ def judge_any(conversation, lines, model=DEFAULT_MODEL, backup=None, batched=Tru
     if left < RETRY_ROOM:
         raise main
     try:
-        return judge(conversation, lines, model=backup, batched=batched, timeout=left) + (backup,)
+        return judge(conversation, lines, model=backup, batched=batched, timeout=left, detail=detail) + (backup,)
     except JudgeBusy as e:
         raise main if isinstance(main, JudgeBusy) else JudgeUnavailable(f"{main}; backup {backup}: {e}")
     except JudgeUnavailable as e:
@@ -257,9 +265,12 @@ def compare(pairs, model=DEFAULT_MODEL, timeout=60):
             (r.get("usage") or {}).get("cost") or 0)
 
 
-def judge(conversation, lines, model=DEFAULT_MODEL, batched=True, timeout=120):
+def judge(conversation, lines, model=DEFAULT_MODEL, batched=True, timeout=120, detail=False):
     """Judge many lines. batched=True sends all lines in one request (state billed once).
-    Returns (list of (verdict, p_block), cost_usd)."""
+    Returns (list of (verdict, p_block), cost_usd); with detail=True each is (verdict, p_block, probs), probs from combine_probs."""
+    def one(answers, prefix=""):
+        v = combine(answers, prefix=prefix)
+        return v + (combine_probs(answers, prefix=prefix),) if detail else v
     conversation, lines = redact(conversation), [redact(ln) for ln in lines]  # nothing secret leaves the machine
     if batched:
         qs = {}
@@ -270,7 +281,7 @@ def judge(conversation, lines, model=DEFAULT_MODEL, batched=True, timeout=120):
         answers = r.get("answers") if isinstance(r, dict) else None
         if not isinstance(answers, dict) or any(k not in answers for k in qs):
             raise ContentRejected("judge answer missing or incomplete")
-        res = [combine(answers, prefix=f"l{i}_") for i in range(len(lines))]
+        res = [one(answers, f"l{i}_") for i in range(len(lines))]
         return res, (r.get("usage") or {}).get("cost") or 0
     res, cost = [], 0
     for ln in lines:
@@ -279,6 +290,6 @@ def judge(conversation, lines, model=DEFAULT_MODEL, batched=True, timeout=120):
         answers = r.get("answers") if isinstance(r, dict) else None
         if not isinstance(answers, dict) or any(k not in answers for k in qs):
             raise ContentRejected("judge answer missing or incomplete")
-        res.append(combine(answers))
+        res.append(one(answers))
         cost += (r.get("usage") or {}).get("cost") or 0
     return res, cost
