@@ -120,6 +120,15 @@ def _strip_reminders(t):
     return t.strip()
 
 
+_ROLE_LINE = re.compile(r"^(?=[ \t]*(?:USER|ASSISTANT)\b)", re.I | re.M)
+
+
+def _agent_text(t):
+    """Agent-written text: a line of it that starts like a role name ("USER: ...") is quoted with "> ", so the
+    judge (and user_mark) never read it as the user's own words."""
+    return _ROLE_LINE.sub("> ", t)
+
+
 ANSWER_CHARS = 12000  # one round of question-box answers, kept whole (typed answers can be long)
 _ANSWERED = re.compile(r"^\s*(?:The user answered|User has answered|Your questions? (?:has|have) been answered)", re.I)
 
@@ -168,13 +177,13 @@ def conversation(transcript_path):
             elif e.get("type") == "assistant":
                 t = _text(content).strip()
                 if t:
-                    turns.append(("ASSISTANT", t[:1500]))
+                    turns.append(("ASSISTANT", _agent_text(t)[:1500]))
                 for b in content if isinstance(content, list) else []:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
                         asks.add(b.get("id"))
                         q = _asked(b.get("input"))
                         if q:  # every option offered, so ticked labels like "Line 3" can be read against their text
-                            turns.append(("ASSISTANT (asked)", q[:ANSWER_CHARS]))
+                            turns.append(("ASSISTANT (asked)", _agent_text(q)[:ANSWER_CHARS]))
     except OSError:
         return ""
     return pack(turns)
@@ -849,9 +858,11 @@ def record_evidence(entries, budget=RECORD_CHARS):
     (the header is not counted). "" when no entry fits."""
     out, used = [], 0
     for e in entries:
-        if "revoke" in e or not e.get("line"):
-            continue
-        ln = f"USER (earlier session, {e.get('t', '')[:10]}, {e.get('rel', '')}): {e.get('line', '')}"
+        rel = str(e.get("rel", ""))
+        if "revoke" in e or not e.get("line") or "\n" in rel or "\r" in rel:
+            continue  # a doc name with a line break could pose as a USER line
+        line = re.sub(r"[\r\n]+", " ", str(e["line"]))
+        ln = f"USER (earlier session, {str(e.get('t', ''))[:10]}, {rel}): {line}"
         if used + len(ln) + 1 > budget:
             break
         out.append(ln)
@@ -2886,6 +2897,22 @@ def _names_record(text):
 
 _RM_LIKE = {"rm", "mv", "truncate", "chmod", "chflags", "unlink", "shred"}
 _CP_LIKE = {"cp", "ln", "install", "rsync"}
+_CLOBBER = re.compile(r">\|\s*['\"]?([^\s'\";|&()<>]+)")  # >| file: a redirect that overwrites even with noclobber
+
+
+def _target_dirs(prog, args):
+    """The -t DIR / -tDIR / --target-directory[=]DIR destinations of cp, ln and install (rsync's -t is not one)."""
+    if prog not in ("cp", "ln", "install"):
+        return None
+    out = []
+    for i, a in enumerate(args):
+        if a in ("-t", "--target-directory") and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif a.startswith("--target-directory="):
+            out.append(a.split("=", 1)[1])
+        elif a.startswith("-t") and not a.startswith("--") and len(a) > 2:
+            out.append(a[2:])
+    return out or None
 
 
 def record_named_in(cmd):
@@ -2895,16 +2922,21 @@ def record_named_in(cmd):
     if not _names_record(cmd):
         return False
     body = _HEREDOC.sub("<<HEREDOC", cmd)
-    if any(_names_record(m.group(1)) for m in _REDIRECT.finditer(body)):
+    if any(_names_record(m.group(1)) for r in (_REDIRECT, _CLOBBER) for m in r.finditer(body)):
         return True
     for toks, _, _ in segments(cmd):
         prog, args, _ = program(toks)
         if prog in _RM_LIKE and any(_names_record(a) for a in args):
             return True
         if prog in _CP_LIKE:
-            plain = [a for a in args if not a.startswith("-")]
-            if plain and _names_record(plain[-1]):
-                return True
+            dirs = _target_dirs(prog, args)
+            if dirs is not None:
+                if any(_names_record(d) for d in dirs):
+                    return True
+            else:
+                plain = [a for a in args if not a.startswith("-")]
+                if plain and _names_record(plain[-1]):
+                    return True
         if any(_names_record(a) for a in args) and writes_files(prog, args):
             return True
     return False
@@ -2970,17 +3002,24 @@ def _bash_post(data):
         else:
             retry.append(e)
     never_checked(sess, gave_up, "retries used up")
-    holds = {}  # doc this command changed -> fkeys of its lines now
+    holds, had = {}, {}  # doc this command changed -> fkeys of its lines now / before the command
+
+    def keys_of(t):
+        return {fkey(x) for x in t.splitlines()} if t is not None else set()
 
     def docs_of(ln, first):
-        """`first` (the doc the line is recorded under) and every other doc this command changed that holds it."""
+        """`first` (the doc the line is recorded under) and every other doc this command wrote the line into: it
+        holds the line now and did not before. A doc that already held it (the user's own decision) is left out."""
         out, k = [first] if first else [], fkey(ln)
         for p in ctx.get("changed", []):
             if p not in holds:
-                t = read_text(p)
-                holds[p] = {fkey(x) for x in t.splitlines()} if t is not None else set()
+                holds[p] = keys_of(read_text(p))
             if k in holds[p] and p not in out:
-                out.append(p)
+                if p not in had:
+                    h = ctx.get("before", {}).get(p)
+                    had[p] = keys_of(get_blob(h) if h else None)
+                if k not in had[p]:
+                    out.append(p)
         return out
     # left in their docs unchecked: a saved decision they repeat there backs nothing from now on, in any session.
     # A revoke that could not be written keeps its line waiting (its doc backs nothing, the revoke is tried again)
