@@ -161,14 +161,14 @@ A doc changing while a shell command runs doesn't mean the agent wrote it. Git b
 The judge sees only this session's conversation. So when an agent copies or shortens a decision you made in an earlier session (a short form of a long plan, say), it would be blocked. The guard keeps a record of your decisions so it can tell the difference.
 
 - **What is saved:** a doc line that passed clearly because you decided it: the judge is sure it makes a choice, isn't labelled as a proposal, and that you said or approved it. Close calls, proposals and facts aren't saved. Each entry keeps the line, its doc, worktree, branch, session and time.
-- **Where:** `.git/decision-guard/decisions.jsonl` in the repo, so it is never committed. All worktrees of a repo share it.
+- **Where:** `.git/decision-guard/decisions.jsonl` in the repo, so it is never committed. All worktrees of a repo share it. In a project without git, it's kept in the guard's data folder (`records/` there), one per project: the folder Claude Code was started in.
 - **When it is used:** only for lines the judge just blocked. They are judged once more, with your saved decisions shown as evidence. Writes that pass the first time cost nothing extra.
 - **What counts:** a saved decision counts only while its line is still in its doc, in the worktree you're working in, as the doc was before the current write. Delete or change the line and it stops counting. Newer saved decisions are shown too, newest first, so the judge can see you changed your mind. A doc moved to another folder with the same file name is followed.
 - **Copies aren't new decisions:** a line let through only because of the record isn't saved again, so a copy can't outlive its original.
 - **A flagged line left on disk:** shell writes are already on disk when they're flagged. If one puts a saved decision back into its doc, that decision stops counting, in every worktree and session, until you decide it again.
 - **Only the guard writes the record.** Write and Edit on it, and shell commands that write to it (`>`, `tee`, `rm`, `mv`, `sed -i`, copying onto it), are blocked. Reading it is fine. Any other change is caught after the command: the record is set aside (renamed) and a fresh one starts, and the agent is told to tell you.
 - **When nothing backs a line** (decisions from before the record existed, or lines written while the guard was down), the block message tells the agent to ask you with a checkbox list, one box per line. Tick the ones that are yours.
-- **Not covered:** decisions never written into a doc; docs outside a git repo; docs renamed to a new file name; a doc restored whole from git history (it isn't judged, so its old lines count again); an agent that changes both the record and the guard's stored fingerprint of it (same user account, so no hook can stop that).
+- **Not covered:** decisions never written into a doc; docs outside both a git repo and the project folder; docs renamed to a new file name (or, without git, moved); a doc restored whole from git history (it isn't judged, so its old lines count again); an agent that changes both the record and the guard's stored fingerprint of it (same user account, so no hook can stop that).
 
 ## Settings
 
