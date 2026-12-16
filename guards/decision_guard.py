@@ -640,12 +640,20 @@ def record_dir(doc_path):
 
 def record_entry(line, doc_path, session, p_user):
     top, branch, _ = _record_where(_existing_folder(doc_path))
-    folder = os.path.dirname(os.path.abspath(doc_path))
-    real = os.path.join(os.path.realpath(folder), os.path.basename(doc_path)) if os.path.isdir(folder) \
-        else os.path.abspath(doc_path)
-    rel = os.path.relpath(real, top) if top else os.path.abspath(doc_path)
+    doc = os.path.abspath(doc_path)
+    # realpath of the nearest existing parent (a repo under a symlink), plus the parts not made yet
+    real = os.path.join(_existing_folder(doc_path), os.path.relpath(doc, _raw_parent(doc)))
+    rel = os.path.relpath(real, top) if top else doc
     return {"key": fkey(line), "line": line, "rel": rel, "worktree": top, "branch": branch,
             "session": (session or "")[:8], "t": time.strftime("%Y-%m-%dT%H:%M:%S"), "p": p_user}
+
+
+def _raw_parent(doc):
+    """The nearest existing parent of doc, not realpath'd."""
+    d = os.path.dirname(doc)
+    while not os.path.isdir(d) and d != os.path.dirname(d):
+        d = os.path.dirname(d)
+    return d
 
 
 def _record_hashes():
@@ -657,37 +665,48 @@ def _record_hashes():
         return {}
 
 
-def _record_store_hash(rdir, sha):
-    """Set (or, with None, remove) the stored sha1 of one record. Several repos share this file: lock it."""
-    with _rlock(STATE):
-        h = _record_hashes()
-        if sha is None:
-            h.pop(rdir, None)
-        else:
-            h[rdir] = sha
-        tmp = os.path.join(STATE, f"{RECORD_HASHES}.{os.getpid()}.tmp")
-        try:
-            with open(tmp, "w") as f:
-                json.dump(h, f)
-            os.replace(tmp, os.path.join(STATE, RECORD_HASHES))
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+def _hash_write(rdir, shas):
+    """Set (or, with None, remove) the accepted sha1s of one record. Caller holds _rlock(STATE): several repos
+    share this file."""
+    h = _record_hashes()
+    if shas is None:
+        h.pop(rdir, None)
+    else:
+        h[rdir] = shas
+    tmp = os.path.join(STATE, f"{RECORD_HASHES}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w") as f:
+            json.dump(h, f)
+        os.replace(tmp, os.path.join(STATE, RECORD_HASHES))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
-def _record_read(rdir):
-    """Entries of the file if it is the one the guard wrote, else []. Caller holds _rlock(rdir)."""
+def _accepted(rdir):
+    v = _record_hashes().get(rdir)
+    return [v] if isinstance(v, str) else (v if isinstance(v, list) else [])
+
+
+def _record_read(rdir, state_locked=False):
+    """(entries, sha1 of the file) if the file is one the guard wrote, else ([], None). Caller holds
+    _rlock(rdir), and _rlock(STATE) when state_locked."""
     path = os.path.join(rdir, RECORD_FILE)
     try:
         with open(path, "rb") as f:
             raw = f.read()
     except FileNotFoundError:
-        return []
-    if hashlib.sha1(raw).hexdigest() != _record_hashes().get(rdir):
+        return [], None
+    sha = hashlib.sha1(raw).hexdigest()
+    if sha not in _accepted(rdir):
         log({"record_set_aside": rdir})
         os.replace(path, f"{path}.set-aside-{time.strftime('%Y%m%d-%H%M%S')}")
-        _record_store_hash(rdir, None)
-        return []
+        if state_locked:
+            _hash_write(rdir, None)
+        else:
+            with _rlock(STATE):
+                _hash_write(rdir, None)
+        return [], None
     out = []
     for ln in raw.decode("utf-8", "replace").splitlines():
         try:
@@ -696,7 +715,7 @@ def _record_read(rdir):
             continue
         if isinstance(e, dict):
             out.append(e)
-    return out
+    return out, sha
 
 
 def record_load(rdir):
@@ -705,23 +724,28 @@ def record_load(rdir):
         if not os.path.isfile(os.path.join(rdir, RECORD_FILE)):
             return []
         with _rlock(rdir):  # the lock record_save holds while it replaces the file and its stored sha1
-            return _record_read(rdir)
+            return _record_read(rdir)[0]
     except (OSError, TimeoutError) as e:
         log({"record_error": f"load {rdir}: {e}"})
         return []
 
 
 def record_save(rdir, entries):
-    """Append entries (newest RECORD_MAX kept). Does nothing, and logs, if storage fails."""
+    """Append entries (newest RECORD_MAX kept). Does nothing, and logs, if storage fails. Both locks are taken
+    before any file is touched. The stored hashes list the old and new file before the file is replaced, so a
+    failure anywhere in between leaves a file the guard accepts."""
     tmp = os.path.join(rdir, f"{RECORD_FILE}.{os.getpid()}.tmp")
     try:
-        with _rlock(rdir):
-            kept = (_record_read(rdir) + list(entries))[-RECORD_MAX:]
+        with _rlock(rdir), _rlock(STATE):
+            old, old_sha = _record_read(rdir, state_locked=True)
+            kept = (old + list(entries))[-RECORD_MAX:]
             data = "".join(json.dumps(e) + "\n" for e in kept).encode()
+            new_sha = hashlib.sha1(data).hexdigest()
             with open(tmp, "wb") as f:
                 f.write(data)
+            _hash_write(rdir, [h for h in (old_sha, new_sha) if h])
             os.replace(tmp, os.path.join(rdir, RECORD_FILE))
-            _record_store_hash(rdir, hashlib.sha1(data).hexdigest())
+            _hash_write(rdir, [new_sha])
     except (OSError, TimeoutError) as e:
         log({"record_error": f"save {rdir}: {e}"})
     finally:

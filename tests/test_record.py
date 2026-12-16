@@ -188,6 +188,43 @@ class RecordStorage(unittest.TestCase):
             p.join()
         self.assertEqual(len(dg.record_load(rd)), 1)  # the skipped save left the record as it was
 
+    def test_failed_final_hash_write_keeps_record(self):
+        rd = self.saved_record(["One door for everything"])
+        real, n = dg._hash_write, [0]
+
+        def flaky(*a):
+            n[0] += 1
+            if n[0] == 2:
+                raise OSError("disk full")
+            return real(*a)
+        dg._hash_write = flaky
+        try:
+            dg.record_save(rd, [dg.record_entry("Two doors", self.doc("docs/plan.md"), "s", .95)])
+        finally:
+            dg._hash_write = real
+        self.assertEqual([e["line"] for e in dg.record_load(rd)], ["One door for everything", "Two doors"])
+        self.assertFalse(glob.glob(os.path.join(rd, "decisions.jsonl.set-aside-*")))
+
+    def test_failed_replace_keeps_old_record(self):
+        rd = self.saved_record(["One door for everything"])
+        real = os.replace
+
+        def boom(src, dst):
+            if dst.endswith("decisions.jsonl"):
+                raise OSError("no")
+            return real(src, dst)
+        os.replace = boom
+        try:
+            dg.record_save(rd, [dg.record_entry("Two doors", self.doc("docs/plan.md"), "s", .95)])
+        finally:
+            os.replace = real
+        self.assertEqual([e["line"] for e in dg.record_load(rd)], ["One door for everything"])
+        self.assertFalse(glob.glob(os.path.join(rd, "decisions.jsonl.set-aside-*")))
+
+    def test_rel_of_doc_in_folder_not_made_yet(self):
+        e = dg.record_entry("One door", self.doc("new/sub/plan.md"), "s", .95)
+        self.assertEqual(e["rel"], "new/sub/plan.md")
+
 
 if __name__ == "__main__":
     unittest.main()
