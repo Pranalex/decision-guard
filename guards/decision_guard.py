@@ -994,9 +994,10 @@ def _time_left(start):
 
 
 def _is_clear(probs):
-    """The judge's answers for every piece of a line say: it claims a choice, is not labeled as open, and the
-    user clearly said it. A close call, a labeled line or a fact is not."""
-    return bool(probs) and all(isinstance(p, dict) and p.get("claim", 0) >= 0.5 and p.get("labeled", 1) < 0.5
+    """The judge's answers for every piece of a line say: it is not labeled as open, and the user clearly said it.
+    A close call or a labeled line is not. Whether the line read as a choice or as a plain fact doesn't matter:
+    that call shifts with context, and a later session can read the same line as a choice and block it."""
+    return bool(probs) and all(isinstance(p, dict) and p.get("labeled", 1) < 0.5
                                and p.get("user_said", 0) >= CLEAR_USER_SAID for p in probs)
 
 

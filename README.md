@@ -160,7 +160,7 @@ A doc changing while a shell command runs doesn't mean the agent wrote it. Git b
 
 The judge sees only this session's conversation. So when an agent copies or shortens a decision you made in an earlier session (a short form of a long plan, say), it would be blocked. The guard keeps a record of your decisions so it can tell the difference.
 
-- **What is saved:** a doc line that passed clearly because you decided it: the judge is sure it makes a choice, isn't labelled as a proposal, and that you said or approved it. Close calls, proposals and facts aren't saved. Each entry keeps the line, its doc, worktree, branch, session and time.
+- **What is saved:** a doc line that passed clearly because you said it: the judge is sure you said or approved it, and it isn't labelled as a proposal. Lines that read as plain facts are saved too, since the judge can read the same line as a choice in a later session. Close calls and proposals aren't saved. Each entry keeps the line, its doc, worktree, branch, session and time.
 - **Where:** `.git/decision-guard/decisions.jsonl` in the repo, so it is never committed. All worktrees of a repo share it. In a project without git, it's kept in the guard's data folder (`records/` there), one per project: the folder Claude Code was started in.
 - **When it is used:** only for lines the judge just blocked. They are judged once more, with your saved decisions shown as evidence. Writes that pass the first time cost nothing extra.
 - **What counts:** a saved decision counts only while its line is still in its doc, in the worktree you're working in, as the doc was before the current write. Delete or change the line and it stops counting. Newer saved decisions are shown too, newest first, so the judge can see you changed your mind. A doc moved to another folder with the same file name is followed.
@@ -243,7 +243,7 @@ The default model scored 54 of 59 before version 0.2.0, when each line was writt
 
 `bench/bench.py` runs the judge alone (no hook) and can compare models and modes.
 
-`bench/record_bench.py` sends 6 invented cases through the real hook with a pre-filled record: copies and shorter wordings of a saved decision (should pass), and lines that claim more, repeat a deleted or an overruled decision, or are unrelated (should be blocked). `--dry-run` shows which saved decisions each case can use, without calling the model.
+`bench/record_bench.py` sends 7 invented cases through the real hook; the record is filled by earlier sessions through the same hook, as it ships: copies and shorter wordings of a saved decision (should pass), and lines that claim more, repeat a deleted or an overruled decision, or are unrelated (should be blocked), and a decision worded as a plain fact (should pass). `--dry-run` shows which saved decisions each case can use, without calling the model.
 
 ## Known limits
 

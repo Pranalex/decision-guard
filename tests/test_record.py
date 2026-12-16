@@ -459,14 +459,22 @@ class RecordUse(RecordUseBase):
         self.assertEqual((saved[0]["rel"], saved[0]["session"]), ("docs/plan.md", SID))
         self.assertEqual(self.last_log()["record_saved"], 1)
 
-    def test_close_calls_labels_and_facts_not_saved(self):
+    def test_close_calls_and_labels_not_saved(self):
         for ln, probs in (("One door for everything", {"claim": .9, "labeled": .02, "user_said": .7}),
                           ("Two doors for the staff", {"claim": .9, "labeled": .9, "user_said": .95}),
-                          ("Three doors in the hall", {"claim": .2, "labeled": .02, "user_said": .95})):
+                          ("Four doors in the yard", {"claim": .2, "labeled": .02, "user_said": .7})):
             self.fake([("OK", .05, probs)])
             dg.find_rot(self.tp, [ln], "Write", src={ln: self.doc("docs/plan.md")})
         self.assertEqual(len(self.convos), 3)  # each one was judged, none skipped as already OK
         self.assertEqual(dg.record_load(self.rd), [])
+
+    def test_line_read_as_a_fact_saved_when_the_user_clearly_said_it(self):
+        # the judge's choice-or-fact call shifts with context: a later session can read the same line as a choice
+        # and block it, so a line the user clearly said is saved however this session read it
+        ln = "Three doors in the hall"
+        self.fake([("OK", .05, {"claim": .2, "labeled": .02, "user_said": .95})])
+        dg.find_rot(self.tp, [ln], "Write", src={ln: self.doc("docs/plan.md")})
+        self.assertEqual([e["line"] for e in dg.record_load(self.rd)], [ln])
 
     def test_nothing_saved_without_src_or_outside_docs_or_git(self):
         ln = "One door for everything"

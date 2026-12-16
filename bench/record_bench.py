@@ -6,8 +6,9 @@ go through, and is anything else (claims more, deleted source, replaced decision
 Each invented case in record/cases.json gets its own temp git repo. The record is filled the way it ships: for each
 saved decision, an earlier session where the user states it and the agent writes it into its doc runs through the
 hook (it saves the line only if the judge passes it clearly). Then the docs are set to the case's final text and
-committed, and a later session, where the user only asked for a short form (no decisions in it), writes
-docs/short.md through the hook. Deny = blocked. A decision the earlier session failed to save is a setup failure,
+committed, and a later session, where the user only asks for a short summary of the earlier decisions (no
+decisions in it), writes docs/short.md through the hook. The hook is started as the plugin starts it (its folder,
+data folder and settings in CLAUDE_PLUGIN_ROOT, CLAUDE_PLUGIN_DATA, CLAUDE_PLUGIN_OPTION_*). Deny = blocked. A decision the earlier session failed to save is a setup failure,
 not a result. Paid: a few cents a run.
 Usage: python3 bench/record_bench.py [--runs 3] [--model M] [--dry-run]
 --dry-run: no hook, no paid call. Builds every case with the record pre-filled and prints which saved decisions
@@ -16,9 +17,12 @@ are live.
 import argparse, json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOOK = os.path.join(HERE, "..", "guards", "decision_guard.py")
-CONVO = [("user", "Here is my long draft of the door notes. Make me a short version of it in docs/short.md."),
-         ("assistant", "I'll write a short version of the draft into docs/short.md.")]
+ROOT = os.path.dirname(HERE)  # the plugin folder: hooks/hooks.json runs
+# python3 "${CLAUDE_PLUGIN_ROOT}/guards/decision_guard.py"
+# the later session gives no line-level evidence: it doesn't say the user wrote the text ("my draft" did, and
+# let every line through on the first pass, so the record was never needed)
+CONVO = [("user", "Put together a short summary of the earlier decisions in docs/short.md."),
+         ("assistant", "I'll write a short summary into docs/short.md.")]
 
 
 def git(d, *args):
@@ -102,7 +106,8 @@ def run_hook(ev, env):
     """True if the hook denied. Raises on a crash, a timeout, empty or unreadable output, or a systemMessage
     (judge unreachable): none of those is a result."""
     try:
-        r = subprocess.run([sys.executable, HOOK], input=json.dumps(ev), capture_output=True, text=True,
+        r = subprocess.run(["python3", os.path.join(env["CLAUDE_PLUGIN_ROOT"], "guards", "decision_guard.py")],
+                           input=json.dumps(ev), capture_output=True, text=True,
                            timeout=180, env=env)
     except subprocess.TimeoutExpired:
         raise RuntimeError("hook timed out after 180s")
@@ -174,10 +179,21 @@ def main():
     os.makedirs(local, exist_ok=True)
     root = tempfile.mkdtemp(prefix="dg-record-bench-", dir=local)
     state = os.path.join(root, "state")
-    os.environ["DECISION_GUARD_STATE"] = state  # set before importing: dg.STATE reads it at import
+    for k in ("DECISION_GUARD_STATE", "DECISION_GUARD_MODEL", "DECISION_GUARD_BACKUP_MODEL"):  # test switches off
+        os.environ.pop(k, None)
+    os.environ["CLAUDE_PLUGIN_DATA"] = state  # the plugin's data folder; set before importing: dg.STATE reads it
     sys.path.insert(0, os.path.join(HERE, "..", "guards"))
     import decision_guard as dg
-    env = {**os.environ, **({"DECISION_GUARD_MODEL": a.model} if a.model else {})}
+    import judge
+    key = judge.api_key()  # from the env file here; the plugin hands it over from its setting, as below
+    if not key and not a.dry_run:
+        sys.exit("no OpenRouter API key")
+    # the hook's environment as the plugin sets it: its folder, its data folder, its settings
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("DECISION_GUARD_ENV_FILE", "OPENROUTER_API_KEY") and not k.startswith("CLAUDE_PLUGIN_OPTION_")}
+    env.update({"CLAUDE_PLUGIN_ROOT": ROOT, "CLAUDE_PLUGIN_DATA": state,
+                "CLAUDE_PLUGIN_OPTION_OPENROUTER_API_KEY": key or "",
+                "CLAUDE_PLUGIN_OPTION_DECISION_MODEL": a.model or "", "CLAUDE_PLUGIN_OPTION_BACKUP_MODEL": ""})
     results = []
     started = time.strftime("%Y-%m-%dT%H:%M:%S")
     os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
