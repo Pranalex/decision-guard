@@ -755,6 +755,67 @@ def record_save(rdir, entries):
             pass
 
 
+RECORD_CHARS = 12000  # most characters of saved decisions shown to the judge
+RECORD_MOVE_SECONDS = 1.5  # most time spent following moved docs in one record_live call
+RECORD_HEADER = ("DECISIONS THE USER MADE IN EARLIER SESSIONS (each was checked against the user's own words when "
+                 "it was written, and is still in its doc; newest first; a newer decision replaces an older one "
+                 "on the same topic):")
+
+
+def record_live(entries, worktree, before=None):
+    """Entries whose line is still in its doc in this worktree, newest first. The doc is <worktree>/<rel>; if it is
+    gone, a git-tracked doc with the same file name is used. `before` maps a doc path to its text from before the
+    current command (None = can't tell, nothing in that doc counts); such a doc is never read from disk. Each doc
+    is read once."""
+    top = os.path.realpath(worktree)
+    held = {os.path.realpath(k): v for k, v in (before or {}).items()}
+    keys = {}  # doc path -> set of fkeys of its lines, or None when it can't be told
+    deadline = time.monotonic() + RECORD_MOVE_SECONDS
+    tracked = []  # git-tracked docs, listed on first need
+
+    def keys_of(path):
+        if path not in keys:
+            text = held[path] if path in held else (read_text(path) if os.path.isfile(path) else None)
+            keys[path] = None if text is None else {fkey(x) for x in text.splitlines()}
+        return keys[path]
+
+    def moved_candidates(rel):
+        if not tracked:
+            out = git_out(top, ["ls-files", "-z"], timeout=max(0.5, deadline - time.monotonic()))
+            tracked.append([x for x in out.decode("utf-8", "replace").split("\0") if x] if out else [])
+        name = os.path.basename(rel)
+        return [os.path.realpath(os.path.join(top, x)) for x in tracked[0] if os.path.basename(x) == name]
+
+    live = []
+    for e in entries:
+        rel, key = e.get("rel"), e.get("key") or fkey(e.get("line", ""))
+        if not rel or not key:
+            continue
+        path = os.path.realpath(os.path.join(top, rel))
+        if path in held or os.path.isfile(path):
+            ok = key in (keys_of(path) or ())
+        else:
+            ok = False
+            if time.monotonic() < deadline:
+                ok = any(c not in held and key in (keys_of(c) or ()) for c in moved_candidates(rel))
+        if ok:
+            live.append(e)
+    return sorted(live, key=lambda e: e.get("t", ""), reverse=True)
+
+
+def record_evidence(entries, budget=RECORD_CHARS):
+    """The header and one line per entry (already newest first), stopping before the lines pass the budget
+    (the header is not counted). "" when no entry fits."""
+    out, used = [], 0
+    for e in entries:
+        ln = f"USER (earlier session, {e.get('t', '')[:10]}, {e.get('rel', '')}): {e.get('line', '')}"
+        if used + len(ln) + 1 > budget:
+            break
+        out.append(ln)
+        used += 1 + len(ln)
+    return "\n".join([RECORD_HEADER] + out) if out else ""
+
+
 SAME_BELOW = 0.5  # p(the short line claims more) under this: it says what its original said
 
 

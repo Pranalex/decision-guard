@@ -104,8 +104,29 @@ class RecordStorage(unittest.TestCase):
         os.makedirs(os.path.join(wt, "docs"), exist_ok=True)
         return wt
 
-    def saved_record(self, lines):
+    def git(self, *args):
+        if args[0] == "mv":
+            os.makedirs(os.path.dirname(self.doc(args[2])), exist_ok=True)
+        git(*args, cwd=self.repo)
+
+    def write_in(self, root, rel, text):
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+
+    def write(self, rel, text):
+        self.write_in(self.repo, rel, text)
+
+    def saved_record(self, lines, doc=None):
+        if doc:  # the doc holds the lines, committed, so a worktree or a move can find it
+            self.write(doc, "# Plan\n" + "".join(x + "\n" for x in lines))
+            self.git("add", doc)
+            self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "doc")
         rd = dg.record_dir(self.doc("docs/plan.md"))
+        if doc:
+            dg.record_save(rd, [dg.record_entry(x, self.doc(doc), "abcdef123456", .95) for x in lines])
+            return rd
         dg.record_save(rd, [dg.record_entry(x, self.doc("docs/plan.md"), "abcdef123456", .95) for x in lines])
         return rd
 
@@ -224,6 +245,76 @@ class RecordStorage(unittest.TestCase):
     def test_rel_of_doc_in_folder_not_made_yet(self):
         e = dg.record_entry("One door", self.doc("new/sub/plan.md"), "s", .95)
         self.assertEqual(e["rel"], "new/sub/plan.md")
+
+    def test_counts_only_while_line_is_in_its_doc(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        self.assertEqual(len(dg.record_live(dg.record_load(rd), self.repo)), 1)
+        self.write("docs/plan.md", "# Plan\n")
+        self.assertEqual(dg.record_live(dg.record_load(rd), self.repo), [])
+
+    def test_formatting_changes_keep_it(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        self.write("docs/plan.md", "- **One door** for everything\n")
+        self.assertEqual(len(dg.record_live(dg.record_load(rd), self.repo)), 1)
+
+    def test_other_worktree_with_different_doc_does_not_count(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        wt = self.add_worktree("other")
+        self.write_in(wt, "docs/plan.md", "Two doors\n")
+        self.assertEqual(dg.record_live(dg.record_load(rd), wt), [])
+
+    def test_other_worktree_with_same_line_counts(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        wt = self.add_worktree("other")
+        self.assertEqual(len(dg.record_live(dg.record_load(rd), wt)), 1)
+
+    def test_doc_moved_with_same_name_is_followed_renamed_is_not(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        self.git("mv", "docs/plan.md", "archive/plan.md")
+        self.assertEqual(len(dg.record_live(dg.record_load(rd), self.repo)), 1)
+        self.git("mv", "archive/plan.md", "archive/old-plan.md")
+        self.assertEqual(dg.record_live(dg.record_load(rd), self.repo), [])
+
+    def test_copy_from_before_the_command_decides(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        p = self.doc("docs/plan.md")
+        self.assertEqual(dg.record_live(dg.record_load(rd), self.repo, before={p: "# Plan\n"}), [])
+        self.assertEqual(dg.record_live(dg.record_load(rd), self.repo, before={p: None}), [])
+        self.assertEqual(len(dg.record_live(dg.record_load(rd), self.repo,
+                                            before={p: "One door for everything\n"})), 1)
+
+    def test_before_doc_is_never_read_and_not_followed_as_a_move(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        self.git("mv", "docs/plan.md", "archive/plan.md")
+        moved = self.doc("archive/plan.md")
+        self.assertEqual(dg.record_live(dg.record_load(rd), self.repo, before={moved: "Nothing\n"}), [])
+
+    def test_each_doc_read_once_and_newest_first(self):
+        rd = self.saved_record(["One door for everything", "Two doors"], doc="docs/plan.md")
+        reads = []
+        real = dg.read_text
+        dg.read_text = lambda p: (reads.append(p), real(p))[1]
+        try:
+            live = dg.record_live(dg.record_load(rd), self.repo)
+        finally:
+            dg.read_text = real
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(len(live), 2)
+        self.assertGreaterEqual(live[0]["t"], live[1]["t"])
+
+    def test_evidence_newest_first_within_budget(self):
+        es = [{"line": f"Decision {i}", "rel": "docs/plan.md", "t": f"2026-12-0{i}T10:00:00"} for i in range(1, 6)]
+        ev = dg.record_evidence(sorted(es, key=lambda e: e["t"], reverse=True), budget=300)
+        self.assertTrue(ev.startswith("DECISIONS THE USER MADE IN EARLIER SESSIONS"))
+        self.assertLess(ev.index("Decision 5"), ev.index("Decision 4"))
+        self.assertNotIn("Decision 1", ev)
+        self.assertLessEqual(len(ev.split('\n', 1)[1]), 300)
+
+    def test_evidence_line_format(self):
+        ev = dg.record_evidence([{"line": "One door for everything", "rel": "docs/plan.md",
+                                  "t": "2026-12-08T10:00:00"}])
+        self.assertIn("USER (earlier session, 2026-12-08, docs/plan.md): One door for everything", ev)
+        self.assertEqual(dg.record_evidence([]), "")
 
 
 if __name__ == "__main__":
