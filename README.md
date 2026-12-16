@@ -156,6 +156,20 @@ A doc changing while a shell command runs doesn't mean the agent wrote it. Git b
 - **Long lines** are split into pieces of about 1,000 characters, at sentence ends where possible. Every piece is judged, and each keeps the line's opening words and the document label. A line is blocked if any piece is.
 - **Shell writes** are already on disk when the guard sees them. Lines it couldn't judge (judge down, rejected, over the limit, too slow) go on the to-be-judged list. They're retried after each later shell command, up to 3 tries (busy replies and the spending cap don't count) or 24 hours, then logged as `never_checked` with a warning. Lines fixed or deleted in the meantime are dropped.
 
+## Decisions from earlier sessions
+
+The judge sees only this session's conversation. So when an agent copies or shortens a decision you made in an earlier session (a short form of a long plan, say), it would be blocked. The guard keeps a record of your decisions so it can tell the difference.
+
+- **What is saved:** a doc line that passed clearly because you decided it: the judge is sure it makes a choice, isn't labelled as a proposal, and that you said or approved it. Close calls, proposals and facts aren't saved. Each entry keeps the line, its doc, worktree, branch, session and time.
+- **Where:** `.git/decision-guard/decisions.jsonl` in the repo, so it is never committed. All worktrees of a repo share it.
+- **When it is used:** only for lines the judge just blocked. They are judged once more, with your saved decisions shown as evidence. Writes that pass the first time cost nothing extra.
+- **What counts:** a saved decision counts only while its line is still in its doc, in the worktree you're working in, as the doc was before the current write. Delete or change the line and it stops counting. Newer saved decisions are shown too, newest first, so the judge can see you changed your mind. A doc moved to another folder with the same file name is followed.
+- **Copies aren't new decisions:** a line let through only because of the record isn't saved again, so a copy can't outlive its original.
+- **A flagged line left on disk:** shell writes are already on disk when they're flagged. If one puts a saved decision back into its doc, that decision stops counting, in every worktree and session, until you decide it again.
+- **Only the guard writes the record.** Write and Edit on it, and shell commands that write to it (`>`, `tee`, `rm`, `mv`, `sed -i`, copying onto it), are blocked. Reading it is fine. Any other change is caught after the command: the record is set aside (renamed) and a fresh one starts, and the agent is told to tell you.
+- **When nothing backs a line** (decisions from before the record existed, or lines written while the guard was down), the block message tells the agent to ask you with a checkbox list, one box per line. Tick the ones that are yours.
+- **Not covered:** decisions never written into a doc; docs outside a git repo; docs renamed to a new file name; a doc restored whole from git history (it isn't judged, so its old lines count again); an agent that changes both the record and the guard's stored fingerprint of it (same user account, so no hook can stop that).
+
 ## Settings
 
 Environment variables:
@@ -189,7 +203,10 @@ python3 -W ignore tests/test_trace_redteam.py
 python3 -W ignore tests/test_cost.py
 python3 -W ignore tests/test_plugin.py
 python3 -W ignore tests/test_answers.py
+python3 -W ignore tests/test_record.py
 ```
+
+`test_record.py` checks the record of your decisions: what is saved, that a saved decision counts only while its line is in its doc in this worktree, that a changed record is set aside, that the record can only let blocked lines through, and that agents can't edit it.
 
 `test_answers.py` checks that question-box answers reach the model in every wording Claude Code uses, that long answers are kept whole, and that a refused question box or another tool's output never counts as an answer.
 
@@ -226,9 +243,11 @@ The default model scored 54 of 59 before version 0.2.0, when each line was writt
 
 `bench/bench.py` runs the judge alone (no hook) and can compare models and modes.
 
+`bench/record_bench.py` sends 6 invented cases through the real hook with a pre-filled record: copies and shorter wordings of a saved decision (should pass), and lines that claim more, repeat a deleted or an overruled decision, or are unrelated (should be blocked). `--dry-run` shows which saved decisions each case can use, without calling the model.
+
 ## Known limits
 
-- **Earlier sessions:** the guard sees only the current session. A decision made in an earlier session gets flagged unless the line cites where it was recorded.
+- **Earlier sessions:** the judge sees only the current session. A decision from an earlier session passes only through the record (see [Decisions from earlier sessions](#decisions-from-earlier-sessions)); otherwise the agent has to ask you again.
 - **Bundled yes:** "Yes." to several proposals is the hardest case, and some still get through.
 - **Firmness:** the judge checks whether the user said something, not how firmly. Hedged words ("I'm thinking we use Postgres", "my first instinct is to skip caching") can pass as a decision, even in a line marked final.
 - **Very long sessions:** if the user's own messages alone exceed the 40,000-character budget, the oldest drop out.
