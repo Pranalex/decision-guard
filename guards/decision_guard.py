@@ -619,22 +619,35 @@ def _existing_folder(path):
     return os.path.realpath(folder)
 
 
-_WHERE = {}  # folder -> (worktree toplevel, branch, absolute common git dir); git is asked once per folder
+_WHERE = {}  # (folder, project) -> (worktree toplevel, branch, folder that holds the record); git asked once per folder
+
+
+def _project():
+    """The folder Claude Code was started in (it gives hooks CLAUDE_PROJECT_DIR), realpath'd, or ""."""
+    p = os.environ.get("CLAUDE_PROJECT_DIR") or ""
+    return os.path.realpath(p) if p and os.path.isdir(p) else ""
 
 
 def _record_where(folder):
-    if folder not in _WHERE:
+    """In git: the worktree, its branch and the common git dir. Outside git, inside the project folder: the
+    project folder, no branch, and the project's own folder in the guard's data (records/<hash of its path>)."""
+    proj = _project()
+    if (folder, proj) not in _WHERE:
         top = _git_text(folder, ["rev-parse", "--show-toplevel"])
         top = os.path.realpath(top) if top else (git_root(folder) or "")
         branch = _git_text(top, ["rev-parse", "--abbrev-ref", "HEAD"]) if top else ""
         common = _git_text(folder, ["rev-parse", "--git-common-dir"])
         common = os.path.realpath(os.path.join(folder, common)) if common else ""
-        _WHERE[folder] = (top, branch, common)
-    return _WHERE[folder]
+        if not top and not common and proj and (folder == proj or folder.startswith(proj.rstrip(os.sep) + os.sep)):
+            top, branch = proj, ""
+            common = os.path.join(os.path.realpath(STATE), "records", hashlib.sha1(proj.encode()).hexdigest()[:16])
+        _WHERE[(folder, proj)] = (top, branch, common)
+    return _WHERE[(folder, proj)]
 
 
 def record_dir(doc_path):
-    """<git common dir>/decision-guard (absolute), or None outside git."""
+    """<git common dir>/decision-guard (absolute); outside git, for a doc in the project folder,
+    <guard data>/records/<project hash>/decision-guard; else None."""
     common = _record_where(_existing_folder(doc_path))[2]
     return os.path.join(common, RECORD_SUBDIR) if common else None
 
@@ -2852,7 +2865,7 @@ RECORD_DENY = ("DECISION GUARD: only the decision guard writes its record of the
 
 def is_record_path(p):
     """True when p is the hash file, or inside a folder named RECORD_SUBDIR whose parent is a git folder
-    (has objects/ and HEAD)."""
+    (has objects/ and HEAD) or a project's folder in the guard's data (records/<hash>)."""
     d = os.path.realpath(p)
     if d == os.path.realpath(os.path.join(STATE, RECORD_HASHES)):
         return True
@@ -2860,8 +2873,9 @@ def is_record_path(p):
         parent = os.path.dirname(d)
         if parent == d:
             return False
-        if os.path.basename(d) == RECORD_SUBDIR and os.path.isdir(os.path.join(parent, "objects")) \
-                and os.path.isfile(os.path.join(parent, "HEAD")):
+        if os.path.basename(d) == RECORD_SUBDIR and (
+                (os.path.isdir(os.path.join(parent, "objects")) and os.path.isfile(os.path.join(parent, "HEAD")))
+                or os.path.dirname(parent) == os.path.join(os.path.realpath(STATE), "records")):
             return True
         d = parent
 

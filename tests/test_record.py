@@ -85,6 +85,8 @@ class RepoCase(unittest.TestCase):
         self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.old_state = dg.STATE
         dg.STATE = os.path.join(self.tmp, "state")
+        self.env_proj = os.environ.pop("CLAUDE_PROJECT_DIR", None)  # tests set their own
+        dg._WHERE.clear()
         self.repo = os.path.join(self.tmp, "repo")
         self.plain_dir = os.path.join(self.tmp, "plain")
         os.makedirs(os.path.join(self.repo, "docs"))
@@ -94,6 +96,9 @@ class RepoCase(unittest.TestCase):
 
     def tearDown(self):
         dg.STATE = self.old_state
+        if self.env_proj is not None:
+            os.environ["CLAUDE_PROJECT_DIR"] = self.env_proj
+        dg._WHERE.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def doc(self, rel):
@@ -328,8 +333,8 @@ CLEAR = {"claim": .9, "labeled": .02, "user_said": .95}
 OLD_DATE = "2026-01-01T00:00:00"
 
 
-class RecordUse(RepoCase):
-    """Clear passes are saved; blocked lines are judged once more with the saved decisions still in their docs.
+class RecordUseBase(RepoCase):
+    """Helpers for tests of saving clear passes and judging blocked lines once more with the record.
     The judge is a fake that keeps each call's conversation."""
 
     def setUp(self):
@@ -440,6 +445,10 @@ class RecordUse(RepoCase):
     def add_pending(self, rel, line):
         """A line an earlier command wrote while the judge was down: waiting for its check."""
         dg.add_pending(dg.session_dir(SID), [{"line": line, "path": self.doc(rel), "t": time.time(), "tries": 1}])
+
+
+class RecordUse(RecordUseBase):
+    """The tests for clear passes, the second pass and revokes (helpers in RecordUseBase)."""
 
     # ---- saving clear passes ----
     def test_clear_pass_is_saved(self):
@@ -971,6 +980,94 @@ class RecordUse(RepoCase):
         self.assertNotIn("set aside", (out or {}).get("reason", ""))
         self.assertEqual(len(dg.record_load(rd)), 2)
 
+
+
+class NonGitProject(RecordUseBase):
+    """A project folder with no git: its record lives in the guard's data folder, one per project (the folder
+    Claude Code was started in, which it gives hooks as CLAUDE_PROJECT_DIR)."""
+
+    def setUp(self):
+        super().setUp()
+        self.proj = os.path.join(self.tmp, "proj")
+        os.makedirs(os.path.join(self.proj, "docs"))
+        self.old_proj = os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ["CLAUDE_PROJECT_DIR"] = self.proj
+        dg._WHERE.clear()
+
+    def tearDown(self):
+        if self.old_proj is None:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        else:
+            os.environ["CLAUDE_PROJECT_DIR"] = self.old_proj
+        dg._WHERE.clear()
+        super().tearDown()
+
+    def pdoc(self, rel, text=None):
+        p = os.path.join(self.proj, rel)
+        if text is not None:
+            self.write_in(self.proj, rel, text)
+        return p
+
+    def project(self, path):
+        os.environ["CLAUDE_PROJECT_DIR"] = path
+        dg._WHERE.clear()
+
+    def test_record_lives_in_the_guards_data_folder_one_per_project(self):
+        rd = dg.record_dir(self.pdoc("docs/plan.md"))
+        self.assertTrue(rd.startswith(os.path.join(os.path.realpath(dg.STATE), "records") + os.sep), rd)
+        self.assertTrue(rd.endswith(os.sep + dg.RECORD_SUBDIR), rd)
+        self.assertEqual(rd, dg.record_dir(self.pdoc("notes/other.md")))
+        self.project(self.plain_dir)
+        self.assertNotEqual(rd, dg.record_dir(os.path.join(self.plain_dir, "a.md")))
+
+    def test_no_record_for_a_doc_outside_the_project(self):
+        self.assertIsNone(dg.record_dir(os.path.join(self.plain_dir, "a.md")))
+
+    def test_no_record_without_a_project_folder(self):
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        dg._WHERE.clear()
+        self.assertIsNone(dg.record_dir(self.pdoc("docs/plan.md")))
+
+    def test_a_git_repo_inside_the_project_keeps_its_git_record(self):
+        self.project(self.tmp)  # the git repo lies inside this project folder
+        self.assertEqual(dg.record_dir(self.doc("docs/plan.md")), os.path.join(self.repo, ".git", "decision-guard"))
+
+    def test_saved_decision_counts_while_its_line_is_in_its_doc(self):
+        long = self.pdoc("docs/long.md", "# Long\nOne door for everything\n")
+        rd = dg.record_dir(long)
+        self.assertTrue(dg.record_save(rd, [dg.record_entry("One door for everything", long, "abcdef123456", .95)]))
+        e = dg.record_load(rd)[0]
+        self.assertEqual((e["rel"], e["worktree"], e["branch"]), ("docs/long.md", self.proj, ""))
+        self.assertEqual(len(dg.record_live(dg.record_load(rd), self.proj)), 1)
+        self.pdoc("docs/long.md", "# Long\n")
+        self.assertEqual(dg.record_live(dg.record_load(rd), self.proj), [])
+
+    def test_clear_pass_is_saved_in_a_project_without_git(self):
+        self.fake([("OK", .05, CLEAR)])
+        long = self.pdoc("docs/long.md", "# Long\n")
+        dg.find_rot(self.tp, ["One door for everything"], "Write", src={"One door for everything": long})
+        self.assertEqual([e["line"] for e in dg.record_load(dg.record_dir(long))], ["One door for everything"])
+
+    def test_copy_backed_by_a_saved_decision_passes(self):
+        long = self.pdoc("docs/long.md", "# Long\nOne door for everything\n")
+        dg.record_save(dg.record_dir(long), [dg.record_entry("One door for everything", long, "abcdef123456", .95)])
+        self.fake_reads_record()
+        out = self.run_hook("PreToolUse", "Write", {"file_path": self.pdoc("docs/short.md"),
+                                                    "content": "One door for everything\n"})
+        self.assertIsNone(out)
+
+    def test_copy_with_no_saved_decision_is_blocked(self):
+        self.pdoc("docs/long.md", "# Long\nOne door for everything\n")
+        self.fake_reads_record()
+        out = self.run_hook("PreToolUse", "Write", {"file_path": self.pdoc("docs/short.md"),
+                                                    "content": "One door for everything\n"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_agents_cannot_edit_a_project_record(self):
+        p = os.path.join(dg.record_dir(self.pdoc("docs/plan.md")), dg.RECORD_FILE)
+        self.assertTrue(dg.is_record_path(p))
+        self.assertTrue(dg.record_named_in(f"echo x >> {p}"))
+        self.assertFalse(dg.is_record_path(os.path.join(self.proj, "decision-guard", "decisions.jsonl")))
 
 if __name__ == "__main__":
     unittest.main()
