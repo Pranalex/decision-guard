@@ -22,7 +22,7 @@ def git(d, *args):
     subprocess.run(["git", *args], cwd=d, check=True, capture_output=True)
 
 
-def build_case(case, tmp, state, dg):
+def build_case(case, tmp, state, dg, session=None):
     """Make the repo, commit the docs, fill the record. Returns (repo, event, entries)."""
     repo = os.path.join(tmp, "repo")
     os.makedirs(repo)
@@ -45,7 +45,7 @@ def build_case(case, tmp, state, dg):
     dg.STATE = state
     os.makedirs(state, exist_ok=True)
     entries = []
-    for i, s in enumerate(case["saved"]):  # order = age; one second apart so "newer" is clear
+    for i, s in enumerate(case["saved"]):  # order = age; a minute apart so "newer" is clear
         e = dg.record_entry(s["line"], os.path.join(repo, s["rel"]), "bench0001", 0.95)
         e["t"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 3600 + 60 * i))
         entries.append(e)
@@ -54,19 +54,74 @@ def build_case(case, tmp, state, dg):
     if not dg.record_save(rdir, entries):
         raise RuntimeError("could not save the record")
     doc = os.path.join(repo, "docs", "short.md")
-    ev = {"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": f"record-{os.getpid()}",
+    ev = {"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": session or f"record-{os.getpid()}",
           "transcript_path": tpath, "cwd": repo,
           "tool_input": {"file_path": doc, "content": "# Short\n\n" + case["new_line"] + "\n"}}
     return repo, ev, entries
 
 
 def run_hook(ev, env):
-    r = subprocess.run([sys.executable, HOOK], input=json.dumps(ev), capture_output=True, text=True,
-                       timeout=180, env=env)
-    out = json.loads(r.stdout) if r.stdout.strip() else {}
+    """True if the hook denied. Raises on a crash, a timeout, empty or unreadable output, or a systemMessage
+    (judge unreachable): none of those is a result."""
+    try:
+        r = subprocess.run([sys.executable, HOOK], input=json.dumps(ev), capture_output=True, text=True,
+                           timeout=180, env=env)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("hook timed out after 180s")
+    if r.returncode != 0:
+        raise RuntimeError(f"hook exited {r.returncode}: {r.stderr.strip()[:300]}")
+    if not r.stdout.strip():
+        if r.stderr.strip():
+            raise RuntimeError(f"hook printed nothing, stderr: {r.stderr.strip()[:300]}")
+        return False  # silent success: the hook let the write through
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError(f"hook output is not JSON: {r.stdout.strip()[:300]}")
+    if not isinstance(out, dict):
+        raise RuntimeError(f"hook output is not an object: {r.stdout.strip()[:300]}")
     if "systemMessage" in out:
         raise RuntimeError(out["systemMessage"])  # judge unreachable: not a result
     return (out.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
+
+
+def log_size(state):
+    try:
+        return os.path.getsize(os.path.join(state, "log.jsonl"))
+    except OSError:
+        return 0
+
+
+def new_log(state, start):
+    """What the hook logged since byte `start`: record counters, cost and calls summed over its log lines."""
+    t = {"record_live": 0, "record_pass": 0, "record_saved": 0, "cost": 0.0, "calls": 0, "notes": []}
+    try:
+        with open(os.path.join(state, "log.jsonl"), "rb") as f:
+            f.seek(start)
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return t
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        for k in ("record_live", "record_pass", "record_saved", "calls"):
+            if isinstance(e.get(k), int):
+                t[k] += e[k]
+        if isinstance(e.get("cost"), (int, float)):
+            t["cost"] += e["cost"]
+        for k in ("record_skipped", "record_failed", "record_error", "record_save_skipped", "record_set_aside"):
+            if e.get(k):
+                t["notes"].append(f"{k}: {e[k]}")
+    return t
+
+
+def save(results, a, path, started):
+    rs = [r for c in results for r in c["runs"]]
+    with open(path, "w") as f:
+        json.dump({"started": started, "model": a.model or "default", "runs": a.runs, "cases": results,
+                   "cost": sum(r.get("cost", 0) for r in rs), "calls": sum(r.get("calls", 0) for r in rs)}, f, indent=1)
 
 
 def main():
@@ -84,6 +139,9 @@ def main():
     import decision_guard as dg
     env = {**os.environ, **({"DECISION_GUARD_MODEL": a.model} if a.model else {})}
     results = []
+    started = time.strftime("%Y-%m-%dT%H:%M:%S")
+    os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
+    out_path = os.path.join(HERE, "results", time.strftime("%Y%m%d-%H%M%S") + "-record.json")
     try:
         n = 0
         for case in cases:
@@ -101,32 +159,43 @@ def main():
                 ev_text = dg.record_evidence(live)
                 print("   evidence block:", "yes" if ev_text else "none")
                 continue
-            outs = []
+            res = {"name": case["name"], "expected": case["expected"], "runs": []}
+            results.append(res)
             for r in range(a.runs):
                 tmp_r = os.path.join(tmp, f"r{r}")
                 os.makedirs(tmp_r)
-                _, ev, _ = build_case(case, tmp_r, state, dg)
-                outs.append("block" if run_hook(ev, env) else "pass")
-            results.append({"name": case["name"], "expected": case["expected"], "got": outs})
-            print(f"{case['name']}: expected {case['expected']}, got {', '.join(outs)}")
+                run, start = {}, log_size(state)
+                try:
+                    _, ev, _ = build_case(case, tmp_r, state, dg, f"record-{os.getpid()}-{n}-{r}")
+                    denied = run_hook(ev, env)
+                    run["got"] = "block" if denied else "pass"
+                except Exception as e:  # keep the earlier paid results
+                    run["error"] = f"{type(e).__name__}: {e}"[:400]
+                    run["got"] = "error"
+                run.update(new_log(state, start))
+                res["runs"].append(run)
+                save(results, a, out_path, started)  # after every run: a late failure keeps earlier results
+                extra = f" [{run['error']}]" if "error" in run else ""
+                print(f"{case['name']} run {r + 1}: expected {case['expected']}, got {run['got']}, "
+                      f"record_live {run.get('record_live', 0)}, record_pass {run.get('record_pass', 0)}{extra}")
         if a.dry_run:
             return
-        wrong_pass = [(c["name"], g) for c in results if c["expected"] == "block" for g in c["got"] if g == "pass"]
-        wrong_block = [(c["name"], g) for c in results if c["expected"] == "pass" for g in c["got"] if g == "block"]
+        rs = [(c, x) for c in results for x in c["runs"]]
+        wrong_pass = [(c["name"], r) for c, r in rs if c["expected"] == "block" and r["got"] == "pass"]
+        wrong_block = [(c["name"], r) for c, r in rs if c["expected"] == "pass" and r["got"] == "block"]
+        errors = [(c["name"], r) for c, r in rs if r["got"] == "error"]
+        lenient = [(c["name"], r) for c, r in rs
+                   if c["expected"] == "pass" and r["got"] == "pass" and not r.get("record_pass")]
+        by_record = [1 for c, r in rs if c["expected"] == "pass" and r["got"] == "pass" and r.get("record_pass")]
         print(f"wrong passes (cases that must block, passed): {len(wrong_pass)}")
         print(f"wrong blocks (cases that must pass, blocked): {len(wrong_block)}")
-        cost = 0.0
-        try:
-            cost = sum(json.loads(l).get("cost", 0) for l in open(os.path.join(state, "log.jsonl")))
-        except OSError:
-            pass
-        print(f"total cost ${cost:.4f}")
-        os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
-        out = os.path.join(HERE, "results", time.strftime("%Y%m%d-%H%M%S") + "-record.json")
-        with open(out, "w") as f:
-            json.dump({"model": a.model or "default", "runs": a.runs, "cases": results,
-                       "wrong_passes": len(wrong_pass), "wrong_blocks": len(wrong_block), "cost": cost}, f, indent=1)
-        print("saved", out)
+        print(f"passes through the record (record_pass > 0): {len(by_record)}")
+        print(f"passed without the record (first pass was lenient): {len(lenient)}")
+        print(f"errors (not counted as pass or block): {len(errors)}")
+        for name, r in errors:
+            print("   ERROR:", name, r["error"])
+        print(f"total cost ${sum(r.get('cost', 0) for _, r in rs):.4f}")
+        print("saved", out_path)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
