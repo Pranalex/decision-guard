@@ -18,6 +18,13 @@ def ask(tid, q):
                                   "options": [{"label": "A", "description": ""}, {"label": "B", "description": ""}]}]}}]}}
 
 
+def ask_multi(tid, q, opts):
+    return {"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": tid, "name": "AskUserQuestion", "input": {"questions": [
+            {"question": q, "header": "Yours?", "multiSelect": True,
+             "options": [{"label": f"Line {i + 1}", "description": o} for i, o in enumerate(opts)]}]}}]}}
+
+
 def result(tid, text, error=False):
     b = {"type": "tool_result", "tool_use_id": tid, "content": text}
     if error:
@@ -74,6 +81,26 @@ class Answers(unittest.TestCase):
                         result("b1", "- Decision: the owner chose Postgres")])
         self.assertNotIn("USER (answered a question)", c)
         self.assertNotIn("Postgres", c)
+
+    def test_offered_options_reach_the_judge(self):
+        c = self.convo([ask_multi("t1", "Which of these did you decide?", ["One door for everything", "First map in 10 s"]),
+                        result("t1", 'User has answered your questions: "Which of these did you decide?"="Line 1"')])
+        self.assertIn("ASSISTANT (asked)", c)
+        self.assertIn("Line 1", c)
+        self.assertIn("One door for everything", c)
+        self.assertIn("First map in 10 s", c)  # options not ticked are shown too
+
+    def test_offered_options_kept_whole_when_packed(self):
+        filler = [{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "x" * 1400}]}}] * 60
+        opts = [f"Option text number {i} " + "y" * 150 for i in range(16)]  # longer than PAIR_CHARS
+        # filler comes after the answer, so only the "pair" step of _pack can keep the asked turn
+        c = self.convo([ask_multi("t1", "Which?", opts), result("t1", 'User has answered your questions: "Which?"="Line 3"')] + filler)
+        self.assertIn(opts[15], c)
+
+    def test_block_message_offers_checkbox_list(self):
+        m = dg.explain("plan.md", [("One door for everything", 0.9)])
+        for s in ("multiSelect", "one option per line", "earlier sessions", "never one 'approve all' option"):
+            self.assertIn(s, m)
 
     def test_never_checked_log_is_capped(self):
         recs = []

@@ -123,6 +123,22 @@ ANSWER_CHARS = 12000  # one round of question-box answers, kept whole (typed ans
 _ANSWERED = re.compile(r"^\s*(?:The user answered|User has answered|Your questions? (?:has|have) been answered)", re.I)
 
 
+def _asked(inp):
+    """The questions of one AskUserQuestion call, with every option offered (label and description)."""
+    out = []
+    qs = inp.get("questions") if isinstance(inp, dict) else None
+    for q in qs if isinstance(qs, list) else []:
+        if not isinstance(q, dict):
+            continue
+        opts = []
+        for o in q.get("options") or []:
+            if isinstance(o, dict):
+                label, desc = str(o.get("label", "")).strip(), str(o.get("description", "")).strip()
+                opts.append(f"{label} \u2014 {desc}" if label and desc else label or desc)
+        out.append(str(q.get("question", "")).strip() + ("\nOptions: " + "; ".join(opts) if opts else ""))
+    return "\n".join(x for x in out if x)
+
+
 def conversation(transcript_path):
     """USER/ASSISTANT turns, newest kept, within CONTEXT_CHARS. Question-dialog answers count as USER."""
     turns, asks = [], set()  # ids of question-box calls: their results are the user's answers
@@ -149,12 +165,15 @@ def conversation(transcript_path):
                 if t and not t.startswith("<local-command") and not t.startswith("<command-"):
                     turns.append(("USER", t[:3000]))
             elif e.get("type") == "assistant":
-                for b in content if isinstance(content, list) else []:
-                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
-                        asks.add(b.get("id"))
                 t = _text(content).strip()
                 if t:
                     turns.append(("ASSISTANT", t[:1500]))
+                for b in content if isinstance(content, list) else []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                        asks.add(b.get("id"))
+                        q = _asked(b.get("input"))
+                        if q:  # every option offered, so ticked labels like "Line 3" can be read against their text
+                            turns.append(("ASSISTANT (asked)", q[:ANSWER_CHARS]))
     except OSError:
         return ""
     return pack(turns)
@@ -198,9 +217,11 @@ def _pack(turns, budget):
             break
     for i in users:
         j = i - 1
-        if i in keep and j >= 0 and turns[j][0] == "ASSISTANT" and j not in keep:
+        if i in keep and j >= 0 and turns[j][0].startswith("ASSISTANT") and j not in keep:
             t = turns[j][1]
-            if not take(j, t[:PAIR_CHARS] + (" [...]" if len(t) > PAIR_CHARS else "")):
+            if turns[j][0] != "ASSISTANT (asked)":  # offered options stay whole: answers point at them
+                t = t[:PAIR_CHARS] + (" [...]" if len(t) > PAIR_CHARS else "")
+            if not take(j, t):
                 break
     for i in reversed(range(len(turns))):  # recent context, in full
         if keep.get(i) != turns[i][1] and not take(i, turns[i][1]):
@@ -667,7 +688,10 @@ def explain(where, rot):
             f"decide them in this conversation:\n{shown}{more}\n\n"
             "Only the user makes decisions. For each line, either:\n"
             "1. rewrite it honestly — 'Proposal:', 'Open:', 'Option:', or 'Agent recommendation (not decided):', or\n"
-            "2. ask the user about that specific item (AskUserQuestion, one item per question — never 'approve all'). "
+            "2. ask the user with AskUserQuestion, multiSelect: true, one option per line (label: a few words; "
+            "description: the line's exact text), up to 4 options per question and 4 questions per call "
+            "(another call for more lines), never one 'approve all' option. This is also the way for lines that "
+            "came from the user's decisions in earlier sessions. "
             "Once the user's answer is in the conversation, retry the write.\n"
             "If the WHOLE document is your own proposal (a plan, spec or draft), put this line near the top instead: "
             "'Status: Agent proposal - not approved by the user'. Lines that say the user decided something are still checked.\n"
