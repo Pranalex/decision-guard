@@ -929,5 +929,38 @@ class RecordUse(RepoCase):
         self.assertEqual([r["rel"] for r in dg.record_load(self.rd) if "revoke" in r], ["docs/long.md"])
 
 
+    # ---- only the guard changes the record ----
+    def test_file_tools_cannot_edit_the_record(self):
+        p = os.path.join(self.repo, ".git", "decision-guard", "decisions.jsonl")
+        for tool, ti in (("Write", {"file_path": p, "content": "{}"}),
+                         ("Edit", {"file_path": p, "old_string": "a", "new_string": "b"})):
+            out = self.run_hook("PreToolUse", tool, ti)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("only the decision guard writes", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_doc_folder_named_decision_guard_is_not_the_record(self):
+        self.assertFalse(dg.is_record_path(os.path.join(self.repo, "docs", "decision-guard", "notes.md")))
+
+    def test_shell_command_naming_the_record_is_denied(self):
+        out = self.run_hook("PreToolUse", "Bash", {"command": "echo '{}' >> .git/decision-guard/decisions.jsonl"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_reading_the_record_is_allowed(self):
+        for cmd in ("cat .git/decision-guard/decisions.jsonl", "grep door .git/decision-guard/decisions.jsonl"):
+            self.assertFalse((self.run_hook("PreToolUse", "Bash", {"command": cmd}) or {}).get("hookSpecificOutput"))
+
+    def test_change_by_a_path_never_named_is_caught_after_the_command(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        out = self.run_shell("python3 -c \"import glob; open(glob.glob('.git/*-guard/*.jsonl')[0], 'a').write('{}\\n')\"")
+        self.assertIn("set aside", out["reason"])
+        self.assertEqual(dg.record_load(rd), [])
+
+    def test_guard_saving_during_a_command_is_not_mistaken_for_a_change(self):
+        rd = self.saved_record(["One door for everything"], doc="docs/plan.md")
+        out = self.run_shell("true", during=lambda: dg.record_save(rd, [dg.record_entry("Two doors", self.doc("docs/plan.md"), "other", .95)]))
+        self.assertNotIn("set aside", (out or {}).get("reason", ""))
+        self.assertEqual(len(dg.record_load(rd)), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

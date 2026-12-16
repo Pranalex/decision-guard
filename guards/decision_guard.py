@@ -2846,7 +2846,58 @@ def never_checked(session, entries, why):
              "count": len(entries), "why": why})  # capped: one record once held millions of lines (209 MB)
 
 
+RECORD_DENY = ("DECISION GUARD: only the decision guard writes its record of the user's decisions. Don't edit it. "
+               "To change a decision, edit the doc it is in; the record follows the doc.")
+
+
+def is_record_path(p):
+    """True when p is inside a folder named RECORD_SUBDIR whose parent is a git folder (has objects/ and HEAD)."""
+    d = os.path.realpath(p)
+    while True:
+        parent = os.path.dirname(d)
+        if parent == d:
+            return False
+        if os.path.basename(d) == RECORD_SUBDIR and os.path.isdir(os.path.join(parent, "objects")) \
+                and os.path.isfile(os.path.join(parent, "HEAD")):
+            return True
+        d = parent
+
+
+def record_named_in(cmd):
+    return ".git/decision-guard" in cmd or f"{RECORD_SUBDIR}/{RECORD_FILE}" in cmd
+
+
+def record_check_after(cwd):
+    """A message if the record changed outside the guard during the command (it is set aside, as record_load
+    does); else None. A missing record, a busy lock or a failure is not a change."""
+    try:
+        rdir = record_dir(os.path.join(cwd, "x"))  # record_dir wants a doc path: its folder is cwd
+        path = os.path.join(rdir, RECORD_FILE) if rdir else ""
+        if not path or not os.path.isfile(path):
+            return None
+        with _rlock(rdir):
+            _, sha = _record_read(rdir)
+        if sha is not None:
+            return None
+        return ("DECISION GUARD: the last command changed the record of the user's decisions (" + path + "). "
+                "Only the decision guard writes it. The record was set aside: decisions from earlier sessions now "
+                "need the user's confirmation again. Tell the user.")
+    except (OSError, TimeoutError) as e:
+        log({"record_error": f"check {cwd}: {e}"[:200]})
+        return None
+
+
 def bash_post(data):
+    msg = record_check_after(data.get("cwd") or os.getcwd())
+    out = _bash_post(data)
+    if not msg:
+        return out
+    if out and out.get("decision") == "block":
+        return {**out, "reason": msg + "\n\n" + out.get("reason", "")}
+    return {"decision": "block", "reason": msg + (("\n\n" + out["systemMessage"]) if out and out.get("systemMessage") else "")}
+
+
+def _bash_post(data):
     d = session_dir(data.get("session_id"))
     sess = (data.get("session_id") or "")[:8]
     cwd, cmd = data.get("cwd") or os.getcwd(), (data.get("tool_input") or {}).get("command", "")
@@ -3114,6 +3165,11 @@ def main():
     try:
         if tool == "Bash":
             if event == "PreToolUse":
+                cmd = (data.get("tool_input") or {}).get("command", "")
+                if record_named_in(cmd) and not is_read_only(cmd):
+                    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                          "permissionDecision": "deny", "permissionDecisionReason": RECORD_DENY}}))
+                    return
                 bash_pre(data)
                 return
             out = bash_post(data)
@@ -3127,6 +3183,12 @@ def main():
             out = artifact_pre(data)
             if out:
                 print(json.dumps(out))
+            return
+        ti = data.get("tool_input") or {}
+        if event == "PreToolUse" and tool in ("Write", "Edit", "MultiEdit", "NotebookEdit") \
+                and is_record_path(ti.get("file_path") or ti.get("notebook_path") or ""):
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                  "permissionDecision": "deny", "permissionDecisionReason": RECORD_DENY}}))
             return
         where, lines = lines_for_tool(tool, data.get("tool_input") or {})
         src = before = None
