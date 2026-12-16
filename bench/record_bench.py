@@ -169,10 +169,12 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     cases = json.load(open(os.path.join(HERE, "record", "cases.json")))["cases"]
-    root = tempfile.mkdtemp(prefix="dg-record-bench-")
+    # not a temp folder: the guard judges it with its default settings (temp folders are skipped by default)
+    local = os.path.join(HERE, "results", "local")  # git-ignored
+    os.makedirs(local, exist_ok=True)
+    root = tempfile.mkdtemp(prefix="dg-record-bench-", dir=local)
     state = os.path.join(root, "state")
     os.environ["DECISION_GUARD_STATE"] = state  # set before importing: dg.STATE reads it at import
-    os.environ["DECISION_GUARD_JUDGE_TEMP"] = "1"
     sys.path.insert(0, os.path.join(HERE, "..", "guards"))
     import decision_guard as dg
     env = {**os.environ, **({"DECISION_GUARD_MODEL": a.model} if a.model else {})}
