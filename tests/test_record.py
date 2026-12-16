@@ -941,13 +941,23 @@ class RecordUse(RepoCase):
     def test_a_doc_folder_named_decision_guard_is_not_the_record(self):
         self.assertFalse(dg.is_record_path(os.path.join(self.repo, "docs", "decision-guard", "notes.md")))
 
-    def test_shell_command_naming_the_record_is_denied(self):
-        out = self.run_hook("PreToolUse", "Bash", {"command": "echo '{}' >> .git/decision-guard/decisions.jsonl"})
-        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+    def test_shell_commands_writing_the_record_or_its_hash_file_are_denied(self):
+        r = ".git/decision-guard/decisions.jsonl"
+        for cmd in (f"echo x >> {r}", f"rm {r}", f"sed -i '' 's/a/b/' {r}", f"cp /tmp/x {r}",
+                    f"printf x | tee {r}", "echo x > /s/record-hashes.json", "rm /s/record-hashes.json"):
+            out = self.run_hook("PreToolUse", "Bash", {"command": cmd})
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
 
-    def test_reading_the_record_is_allowed(self):
-        for cmd in ("cat .git/decision-guard/decisions.jsonl", "grep door .git/decision-guard/decisions.jsonl"):
-            self.assertFalse((self.run_hook("PreToolUse", "Bash", {"command": cmd}) or {}).get("hookSpecificOutput"))
+    def test_commands_that_only_read_or_mention_the_record_are_allowed(self):
+        r = ".git/decision-guard/decisions.jsonl"
+        for cmd in (f"cat {r}", f"grep door {r}", f'git commit -m "mention {r}"', f"cp {r} /tmp/b",
+                    f"cat {r} > /tmp/o"):
+            self.assertFalse((self.run_hook("PreToolUse", "Bash", {"command": cmd}) or {}).get("hookSpecificOutput"), cmd)
+
+    def test_file_tools_cannot_edit_the_hash_file(self):
+        p = os.path.join(dg.STATE, dg.RECORD_HASHES)
+        out = self.run_hook("PreToolUse", "Write", {"file_path": p, "content": "{}"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_change_by_a_path_never_named_is_caught_after_the_command(self):
         rd = self.saved_record(["One door for everything"], doc="docs/plan.md")

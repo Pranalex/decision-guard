@@ -2851,8 +2851,11 @@ RECORD_DENY = ("DECISION GUARD: only the decision guard writes its record of the
 
 
 def is_record_path(p):
-    """True when p is inside a folder named RECORD_SUBDIR whose parent is a git folder (has objects/ and HEAD)."""
+    """True when p is the hash file, or inside a folder named RECORD_SUBDIR whose parent is a git folder
+    (has objects/ and HEAD)."""
     d = os.path.realpath(p)
+    if d == os.path.realpath(os.path.join(STATE, RECORD_HASHES)):
+        return True
     while True:
         parent = os.path.dirname(d)
         if parent == d:
@@ -2863,8 +2866,34 @@ def is_record_path(p):
         d = parent
 
 
+def _names_record(text):
+    return ".git/decision-guard" in text or f"{RECORD_SUBDIR}/{RECORD_FILE}" in text or RECORD_HASHES in text
+
+
+_RM_LIKE = {"rm", "mv", "truncate", "chmod", "chflags", "unlink", "shred"}
+_CP_LIKE = {"cp", "ln", "install", "rsync"}
+
+
 def record_named_in(cmd):
-    return ".git/decision-guard" in cmd or f"{RECORD_SUBDIR}/{RECORD_FILE}" in cmd
+    """True when the command WRITES the record (or its hash file): a redirect or tee target names it, a delete/move
+    type program is given it, a copy type program's destination (last non-option argument) is it, or an in-place
+    editor is given it. Reading, copying out and mentioning it in text pass; record_check_after is the net."""
+    if not _names_record(cmd):
+        return False
+    body = _HEREDOC.sub("<<HEREDOC", cmd)
+    if any(_names_record(m.group(1)) for m in _REDIRECT.finditer(body)):
+        return True
+    for toks, _, _ in segments(cmd):
+        prog, args, _ = program(toks)
+        if prog in _RM_LIKE and any(_names_record(a) for a in args):
+            return True
+        if prog in _CP_LIKE:
+            plain = [a for a in args if not a.startswith("-")]
+            if plain and _names_record(plain[-1]):
+                return True
+        if any(_names_record(a) for a in args) and writes_files(prog, args):
+            return True
+    return False
 
 
 def record_check_after(cwd):
@@ -3166,7 +3195,7 @@ def main():
         if tool == "Bash":
             if event == "PreToolUse":
                 cmd = (data.get("tool_input") or {}).get("command", "")
-                if record_named_in(cmd) and not is_read_only(cmd):
+                if record_named_in(cmd):
                     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                           "permissionDecision": "deny", "permissionDecisionReason": RECORD_DENY}}))
                     return
