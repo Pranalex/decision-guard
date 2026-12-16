@@ -1,13 +1,13 @@
 {
   "name": "decision-guard",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Stops AI agents from writing their own proposals into your docs as if you had decided them",
   "author": {
-    "name": "EcossAIah",
-    "url": "https://github.com/EcossAIah"
+    "name": "Pranalex",
+    "url": "https://github.com/Pranalex"
   },
-  "homepage": "https://github.com/EcossAIah/decision-guard",
-  "repository": "https://github.com/EcossAIah/decision-guard",
+  "homepage": "https://github.com/Pranalex/decision-guard",
+  "repository": "https://github.com/Pranalex/decision-guard",
   "license": "Apache-2.0",
   "keywords": ["hooks", "documentation", "decisions", "agents"],
   "userConfig": {

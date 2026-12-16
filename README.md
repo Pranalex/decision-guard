@@ -1,7 +1,7 @@
 # decision-guard
 
-[![License](https://img.shields.io/github/license/EcossAIah/decision-guard)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/EcossAIah/decision-guard)](https://github.com/EcossAIah/decision-guard/releases)
+[![License](https://img.shields.io/github/license/Pranalex/decision-guard)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Pranalex/decision-guard)](https://github.com/Pranalex/decision-guard/releases)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](guards)
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-D97757)](#install)
@@ -71,7 +71,7 @@ Requirements: Claude Code, Python 3.9+ (standard library only), macOS or Linux, 
 ### As a plugin
 
 ```bash
-claude plugin marketplace add EcossAIah/decision-guard
+claude plugin marketplace add Pranalex/decision-guard
 claude plugin install decision-guard@decision-guard
 ```
 
