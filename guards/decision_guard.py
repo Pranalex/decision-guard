@@ -136,6 +136,33 @@ ANSWER_CHARS = 12000  # one round of question-box answers, kept whole (typed ans
 _ANSWERED = re.compile(r"^\s*(?:The user answered|User has answered|Your questions? (?:has|have) been answered)", re.I)
 
 
+TICKED = "USER (answered a question, ticked boxes)"  # an answer to tick boxes only: see user_mark
+
+
+def _all_ticks(inp):
+    """Every question of this AskUserQuestion call is a tick box (multiSelect): its answer can only approve the
+    options it ticks. A one-choice question can pick something else and so take an earlier decision back."""
+    qs = inp.get("questions") if isinstance(inp, dict) else None
+    return bool(qs) and isinstance(qs, list) and all(isinstance(q, dict) and q.get("multiSelect") is True for q in qs)
+
+
+_ANSWER_WORDS = {"the", "user", "has", "have", "been", "answered", "your", "questions", "you", "can", "now",
+                 "continue", "with", "these", "answers", "in", "mind"}  # Claude Code's own wording around answers
+
+
+def _only_offered(answer, inp):
+    """The answer holds nothing but the questions, the labels they offered and Claude Code's own wording: no word
+    the user typed. Typed words could take something back, so such an answer counts like a typed message."""
+    rest = answer
+    texts = []
+    for q in inp.get("questions") or []:
+        texts.append(str(q.get("question") or ""))
+        texts += [str(o.get("label") or "") for o in q.get("options") or [] if isinstance(o, dict)]
+    for t in sorted((t.strip() for t in texts if t.strip()), key=len, reverse=True):
+        rest = rest.replace(t, " ")
+    return all(w in _ANSWER_WORDS for w in _WORD.findall(rest.lower()))
+
+
 def _asked(inp):
     """The questions of one AskUserQuestion call, with every option offered (label and description)."""
     out = []
@@ -178,6 +205,7 @@ def conversation(transcript_path):
     chat's current branch counts (on_branch): messages a rewind left behind are not read."""
     turns, asks = [], {}  # question-box call id -> index of its asked turn (None: nothing to show)
     pairs = {}  # index of an answer -> index of the asked turn it answers: _pack keeps them together
+    ticks = {}  # asked turn -> its call's input, when every question is a tick box (multiSelect): see TICKED
     try:
         records = []
         for raw in open(transcript_path, encoding="utf-8", errors="ignore"):
@@ -210,7 +238,8 @@ def conversation(transcript_path):
                                               if turns[k][0] == "ASSISTANT (asked)" and k not in pairs.values()), None)
                                 if j is not None:
                                     pairs[len(turns)] = j
-                                turns.append(("USER (answered a question)", r[:ANSWER_CHARS]))
+                                ticked = j in ticks and _only_offered(r, ticks[j])
+                                turns.append((TICKED if ticked else "USER (answered a question)", r[:ANSWER_CHARS]))
                 t = _strip_reminders(_text(content))
                 if t and not t.startswith("<local-command") and not t.startswith("<command-"):
                     turns.append(("USER", t[:3000]))
@@ -223,6 +252,8 @@ def conversation(transcript_path):
                         q = _asked(b.get("input"))
                         asks[b.get("id")] = len(turns) if q else None
                         if q:  # every option offered, so ticked labels like "Line 3" can be read against their text
+                            if _all_ticks(b.get("input")):
+                                ticks[len(turns)] = b.get("input")
                             turns.append(("ASSISTANT (asked)", _agent_text(q)[:ANSWER_CHARS]))
     except OSError:
         return ""
@@ -310,6 +341,7 @@ def new_lines(text, old=""):
 
 
 _WORD = re.compile(r"[a-z0-9]+(?:['’][a-z]+)?")
+FLAGGED_PART = {}  # line -> the first of its pieces judged BLOCK (this hook run): the block message shows it
 SHORTENED = {}  # fkey(new line) -> the line it was cut from (this hook run): find_rot asks the model to compare
 
 
@@ -591,8 +623,11 @@ OK_FILE = [None]  # set by main(): this session's lines judged OK, keyed to what
 
 
 def user_mark(convo):
-    """Changes whenever the user says or answers something new: a line judged OK stays OK only until then."""
-    return hashlib.sha1("\n".join(l for l in convo.split("\n") if l.startswith("USER")).encode()).hexdigest()[:16]
+    """Changes whenever the user types something new or answers a question: a line judged OK stays OK only until
+    then. Answers to tick boxes only (TICKED) don't change it: ticking only approves, and a write retried after
+    the answer must not be judged all over again (the judge could flag lines it let through a minute earlier)."""
+    return hashlib.sha1("\n".join(l for l in convo.split("\n") if l.startswith("USER")
+                                  and not l.startswith(TICKED)).encode()).hexdigest()[:16]
 
 
 def _ok_key(mark, ln):
@@ -1192,6 +1227,8 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=No
     lines = [ln for ln in dict.fromkeys(lines) if not is_stamp(ln)]
     if not lines:
         return [], 0.0
+    for ln in lines:
+        FLAGGED_PART.pop(ln, None)
     convo = conversation(transcript_path)
     if not convo:  # no conversation = no evidence either way; don't guess
         raise RuntimeError("transcript not readable, cannot judge")
@@ -1246,8 +1283,9 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=No
                                                 "write it in smaller pieces")
                 raise
             cost, calls, by_backup = cost + c, calls + 1, by_backup + (used != MODEL)
-            for (i, _), r in zip(batch, res):  # (verdict, p) or, with the judge's answers, (verdict, p, probs)
+            for (i, pc), r in zip(batch, res):  # (verdict, p) or, with the judge's answers, (verdict, p, probs)
                 if r[0] == "BLOCK":
+                    FLAGGED_PART.setdefault(lines[i], pc)
                     flagged[i] = max(flagged.get(i, 0), r[1])
                 probs.setdefault(i, []).append(r[2] if len(r) > 2 else None)
     except BaseException as e:  # incl. the hook being killed: the log must not claim lines were judged
@@ -1283,8 +1321,23 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=No
     return rot, cost + ccost
 
 
+def _flagged_part(ln):
+    """The part of a long line the judge blocked, when it is not the line's first piece, else None."""
+    pc = FLAGGED_PART.get(ln)
+    ps = pieces(judge.redact(ln))
+    if not pc or pc not in ps or ps.index(pc) == 0:
+        return None
+    m = STATUS_SUFFIX.search(pc)
+    body = pc[:m.start()] if m else pc
+    return body.split(" [...] ", 1)[1] if " [...] " in body else body
+
+
 def explain(where, rot):
-    shown = "\n".join(f"  - {ln[:160]}" for ln, _ in rot[:12])
+    def one(ln):
+        part = _flagged_part(ln)
+        return f"  - {ln[:160]}" + (f"\n    (flagged part, further on in this long line: \"{part[:200]}...\")"
+                                     if part else "")
+    shown = "\n".join(one(ln) for ln, _ in rot[:12])
     more = f"\n  (+{len(rot) - 12} more)" if len(rot) > 12 else ""
     return (f"DECISION GUARD ({where}): these lines read as decided/settled, but the user did not "
             f"decide them in this conversation:\n{shown}{more}\n\n"

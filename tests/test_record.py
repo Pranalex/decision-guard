@@ -581,6 +581,24 @@ class RecordUse(RecordUseBase):
         dg.find_rot(self.tp, [long], "Write", src={long: self.doc("docs/plan.md")})
         self.assertEqual(dg.record_load(self.rd), [])
 
+    def test_block_message_shows_the_flagged_part_of_a_long_line(self):
+        # a long line is judged in pieces; the message showed only the line's start, so agents blamed the wrong text
+        long = "The hall gets a fresh coat of paint, as the user said. " + " ".join(
+            f"Sentence {i} says the hall keeps its old tiles." for i in range(60))
+        ps = dg.pieces(long)
+        self.assertGreater(len(ps), 2)
+        self.fake([("OK", .1, CLEAR) if k != 1 else BLOCKED for k in range(len(ps))])
+        rot, _ = dg.find_rot(self.tp, [long], "Write")
+        msg = dg.explain("plan.md", rot)
+        part = ps[1].split(" [...] ", 1)[1]
+        self.assertIn(part[:80], msg)
+        self.assertIn(long[:60], msg)  # the line is still named by its start
+
+    def test_block_message_short_line_unchanged(self):
+        self.fake([BLOCKED])
+        rot, _ = dg.find_rot(self.tp, ["One door for everything"], "Write")
+        self.assertNotIn("flagged part", dg.explain("plan.md", rot))
+
     # ---- blocked lines judged again with the record ----
     def test_blocked_line_backed_by_record_passes_and_is_not_saved(self):
         self.saved_record(["One door for everything"], doc="docs/long.md")
