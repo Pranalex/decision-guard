@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- Fixed: after a busy day the record stopped helping. When a line was blocked, the judge was shown only the newest saved decisions that fit its 12,000-character limit, so a decision made a few hours earlier was cut, and lines the user had decided were asked about again. Now a quarter of the space goes to the newest saved decisions, then to the ones that share the most telling words with the blocked lines (words most saved decisions hold do not count), then to the newest again.
+- A saved decision picked because it matches a line comes with the newer ones that match that line at least half as well, or is left out: a newer decision on the same topic may have replaced it. Known limit: a decision that replaced an older one but shares few words with the blocked line is shown only if it is among the newest.
+
 ## 0.3.3
 
 - Fixed: after the user rewound a chat, the guard still read the messages the rewind left behind (it read the whole chat file), so an answer the user had taken back still counted as theirs. Only the chat's current branch is read now; messages from before a compaction still count.

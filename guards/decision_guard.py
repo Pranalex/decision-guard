@@ -17,7 +17,7 @@ Hook events (see settings.json):
   only fingerprints (hashes) for fast lookup.
 Fails open (with a visible warning) if the model can't be reached.
 """
-import fcntl, hashlib, json, os, re, shutil, sys, tempfile, time
+import fcntl, hashlib, json, math, os, re, shutil, sys, tempfile, time
 from collections.abc import Mapping
 from html.parser import HTMLParser
 
@@ -923,20 +923,73 @@ def record_live(entries, worktree, before=None):
     return sorted(live, key=lambda e: e.get("t", ""), reverse=True)
 
 
-def record_evidence(entries, budget=RECORD_CHARS):
-    """The header and one line per entry (already newest first), stopping before the lines pass the budget
-    (the header is not counted). "" when no entry fits."""
-    out, used = [], 0
+def _match_groups(texts, lines):
+    """For each of `lines`: the indexes of `texts` (newest first) it shares telling words with, as groups, best
+    match first. A shared word counts more the fewer texts hold it; one found in more than half of them counts
+    for nothing. A group is one match plus the newer texts that match the same line at least half as well as
+    its best match: a newer decision on the same topic may have replaced the older one, so they are shown
+    together or not at all."""
+    sets = [set(_words(t)) for t in texts]
+    df = {}
+    for s in sets:
+        for w in s:
+            df[w] = df.get(w, 0) + 1
+    idf = {w: math.log((len(sets) + 1) / c) for w, c in df.items() if c * 2 <= len(sets)}
+    out = []
+    for ln in lines:
+        lw = set(_words(ln))
+        score = [sum(idf.get(w, 0) for w in lw & s) for s in sets]
+        best = max(score, default=0)
+        strong = [i for i, x in enumerate(score) if best > 0 and x >= best / 2]
+        hits = sorted((i for i, x in enumerate(score) if x > 0), key=lambda i: (-score[i], i))
+        out.append([[j for j in strong if j < i] + [i] for i in hits])
+    return out
+
+
+RECORD_NEWEST_SHARE = 0.25  # this share of the evidence budget always goes to the newest saved decisions
+
+
+def record_evidence(entries, budget=RECORD_CHARS, lines=None):
+    """The header and one line per entry, as many as fit the budget (the header is not counted). `entries` are
+    newest first. RECORD_NEWEST_SHARE of the budget goes to the newest entries, whatever the lines. With `lines`
+    (the blocked lines being judged), the entries that best match them come next, each line's best group in turn
+    (see _match_groups), so an old decision a line needs is not cut by a busy day's newer ones; a group that
+    doesn't fit whole is left out. The space left goes to the newest, up to the first that doesn't fit. The same
+    text is shown once. Shown newest first. "" when no entry fits."""
+    shown, seen = [], set()
     for e in entries:
         rel = str(e.get("rel", ""))
         if "revoke" in e or not e.get("line") or _ANY_BREAK.search(rel):
             continue  # a doc name with a line break could pose as a USER line
         line = _ANY_BREAK.sub(" ", str(e["line"]))
-        ln = f"USER (earlier session, {_ANY_BREAK.sub(' ', str(e.get('t', ''))[:10])}, {rel}): {line}"
-        if used + len(ln) + 1 > budget:
-            break
-        out.append(ln)
-        used += 1 + len(ln)
+        if line in seen:
+            continue
+        seen.add(line)
+        shown.append((line, f"USER (earlier session, {_ANY_BREAK.sub(' ', str(e.get('t', ''))[:10])}, {rel}): {line}"))
+    picked, used = set(), [0]
+
+    def take(group, limit):
+        new = [i for i in group if i not in picked]
+        size = sum(len(shown[i][1]) + 1 for i in new)
+        if used[0] + size > limit:
+            return False
+        picked.update(new)
+        used[0] += size
+        return True
+
+    def newest(limit):  # stops at the first one with no room: never an older one shown past a newer one left out
+        for i in range(len(shown)):
+            if not take([i], limit):
+                return
+    newest(budget * RECORD_NEWEST_SHARE)
+    if lines:
+        per = _match_groups([x for x, _ in shown], lines)
+        for k in range(max(map(len, per), default=0)):
+            for groups in per:
+                if k < len(groups):
+                    take(groups[k], budget)
+    newest(budget)
+    out = [shown[i][1] for i in sorted(picked)]
     return "\n".join([RECORD_HEADER] + out) if out else ""
 
 
@@ -1097,8 +1150,7 @@ def record_second_pass(convo, rot, src, before, start, rec):
             if rdir not in loaded:
                 loaded[rdir] = record_load(rdir)
             live = record_live(loaded[rdir], top, before)
-            evidence = record_evidence(live)
-            if not evidence:
+            if not record_evidence(live):
                 continue
             rec["record_live"] += len(live)
             items = [(ln, pc) for ln in group for pc in pieces(judge.redact(ln))]
@@ -1109,6 +1161,8 @@ def record_second_pass(convo, rot, src, before, start, rec):
                     rec["record_skipped"], done = "time", False
                     break
                 batch = items[b:b + LINES_PER_CALL]
+                # each call shows the saved decisions that best match its own lines
+                evidence = record_evidence(live, lines=list(dict.fromkeys(ln for ln, _ in batch)))
                 res, c, used = judge.judge_any(evidence + "\n\n" + convo, [pc for _, pc in batch], model=MODEL,
                                                backup=BACKUP_MODEL, batched=True, timeout=left)
                 cost += c

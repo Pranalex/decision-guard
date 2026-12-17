@@ -324,6 +324,88 @@ class RecordStorage(RepoCase):
         self.assertIn("USER (earlier session, 2026-12-08, docs/plan.md): One door for everything", ev)
         self.assertEqual(dg.record_evidence([]), "")
 
+    @staticmethod
+    def busy_day(n=40, start=2):
+        """n saved decisions, newer than 2026-12-01, that share only everyday words with the tests' lines."""
+        return [{"line": f"Decision {i}: the hall gets a fresh coat of paint and the kitchen keeps its old tiles",
+                 "rel": "docs/plan.md", "t": f"2026-12-{start:02d}T10:{i:02d}:00"} for i in range(n)]
+
+    def test_evidence_shows_the_old_decision_that_matches_a_blocked_line(self):
+        # a busy day saves many newer decisions: the one the blocked line needs must still reach the judge
+        old = {"line": "The app's code is published under the Apache licence", "rel": "docs/plan.md",
+               "t": "2026-12-01T10:00:00"}
+        es = sorted(self.busy_day() + [old], key=lambda e: e["t"], reverse=True)
+        self.assertNotIn("Apache", dg.record_evidence(es, budget=600))  # newest first alone cuts it
+        ev = dg.record_evidence(es, budget=600, lines=["The app is published under the Apache 2.0 licence"])
+        self.assertIn("Apache licence", ev)
+        self.assertLessEqual(len(ev.split("\n", 1)[1]), 600)
+
+    def test_evidence_gives_each_blocked_line_its_best_match(self):
+        old = [{"line": "Lunch is served at noon in the yard", "rel": "docs/a.md", "t": "2026-12-01T10:00:00"},
+               {"line": "The front gate stays locked at night", "rel": "docs/b.md", "t": "2026-12-01T11:00:00"}]
+        es = sorted(self.busy_day() + old, key=lambda e: e["t"], reverse=True)
+        ev = dg.record_evidence(es, budget=400, lines=["Lunch at noon, in the yard", "Lock the front gate at night"])
+        self.assertIn("Lunch is served at noon", ev)
+        self.assertIn("front gate stays locked", ev)
+
+    def test_evidence_fills_the_space_left_with_the_newest(self):
+        old = {"line": "Lunch is served at noon in the yard", "rel": "docs/a.md", "t": "2026-12-01T10:00:00"}
+        day = self.busy_day(5)
+        es = sorted(day + [old], key=lambda e: e["t"], reverse=True)
+        one = len(f"USER (earlier session, 2026-12-02, docs/plan.md): {day[0]['line']}") + 1
+        ev = dg.record_evidence(es, budget=one * 3, lines=["Lunch at noon, in the yard"])
+        self.assertIn("Lunch is served at noon", ev)
+        self.assertIn("Decision 4:", ev)  # the newest of the rest
+        self.assertNotIn("Decision 0:", ev)
+        self.assertLess(ev.index("Decision 4:"), ev.index("Lunch is served"))  # shown newest first
+
+    def test_evidence_shows_an_old_decision_only_with_the_newer_one_that_may_replace_it(self):
+        # the user took A back with B, and both lines are still in their docs (a log keeps both): showing A
+        # without B would let the taken-back line through. B matches the line at least half as well as A does
+        # (it names what it changes); a take-back sharing fewer words with the line is shown only if newest.
+        a = {"line": "The store uses Postgres for every table", "rel": "docs/a.md", "t": "2026-12-01T10:00:00"}
+        b = {"line": "Changed: the store no longer uses Postgres for every table, it uses SQLite", "rel": "docs/b.md",
+             "t": "2026-12-01T12:00:00"}
+        old = [{"line": "Lunch is served at noon in the yard " + "and the path is long " * k, "rel": "docs/c.md",
+                "t": f"2026-11-{10 + k:02d}T10:00:00"} for k in range(5)]  # older ones, short and long
+        es = sorted(self.busy_day() + old + [a, b], key=lambda e: e["t"], reverse=True)
+        seen = 0
+        for budget in range(40, 3000, 7):
+            for lines in (["The store uses Postgres for every table"], None):
+                ev = dg.record_evidence(es, budget=budget, lines=lines)
+                if "Postgres for every table" in ev.replace("no longer uses Postgres for every table", ""):
+                    seen += 1
+                    self.assertIn("it uses SQLite", ev, f"budget {budget}: the old one shown without the newer")
+        self.assertGreater(seen, 0)
+
+    def test_evidence_always_starts_with_the_newest(self):
+        # blocked lines pick which saved decisions are shown: they can't push the newest out
+        old = [{"line": f"Lunch {i} is served at noon in the yard", "rel": "docs/a.md",
+                "t": f"2026-12-01T10:{i:02d}:00"} for i in range(30)]
+        newest = {"line": "Dinner moves indoors", "rel": "docs/b.md", "t": "2026-12-09T10:00:00"}
+        es = sorted(old + [newest], key=lambda e: e["t"], reverse=True)
+        ev = dg.record_evidence(es, budget=600, lines=[f"Lunch {i} at noon, in the yard" for i in range(30)])
+        self.assertIn("Dinner moves indoors", ev)
+
+    def test_match_ignores_words_most_saved_decisions_hold(self):
+        texts = [e["line"] for e in self.busy_day(10)] + ["Lunch is served at noon in the yard"]
+        self.assertEqual(dg._match_groups(texts, ["the hall and the kitchen"]), [[]])
+        self.assertEqual(dg._match_groups(texts, ["Lunch at noon in the hall"])[0][0], [10])
+
+    def test_evidence_same_text_shown_once(self):
+        es = [{"line": "Lunch is served at noon", "rel": f"docs/{n}.md", "t": "2026-12-01T10:00:00"} for n in "ab"]
+        self.assertEqual(dg.record_evidence(es).count("Lunch is served at noon"), 1)
+
+    def test_evidence_without_matches_is_the_newest_in_order(self):
+        # the newest-first part never jumps over a newer decision it had no room for: an older one shown without
+        # the newer one could be a decision the user took back
+        es = [{"line": f"Lunch {k} is served at noon " + "in the long yard " * (k % 4 * 6), "rel": "docs/a.md",
+               "t": f"2026-12-{20 - k:02d}T10:00:00"} for k in range(12)]
+        for budget in range(40, 2500, 9):
+            ev = dg.record_evidence(es, budget=budget)
+            shown = [k for k in range(12) if f"Lunch {k} is" in ev]
+            self.assertEqual(shown, list(range(len(shown))), f"budget {budget}")
+
 
 
 SID = "sess1234"
@@ -514,6 +596,25 @@ class RecordUse(RecordUseBase):
         r = self.last_log()
         self.assertEqual((r["record_live"], r["record_pass"], r["record_saved"], r["calls"], r["rot"]),
                          (1, 1, 0, 2, 0))
+
+    def test_second_pass_shows_an_old_matching_decision_from_a_big_record(self):
+        # after a busy day the record holds far more than the judge is shown: the matching one must be among them
+        ln = "The app's code is published under the Apache licence"
+        filler = [f"Decision {i}: the hall gets a fresh coat of paint and the kitchen keeps its old tiles, "
+                  "and the porch light stays on until late in the evening" for i in range(150)]
+        self.write("docs/long.md", "# Plan\n" + "".join(x + "\n" for x in [ln] + filler))
+        self.git("add", "docs/long.md")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "doc")
+        es = [dg.record_entry(x, self.doc("docs/long.md"), "abcdef123456", .95) for x in [ln] + filler]
+        for i, e in enumerate(es):  # the matching decision is the oldest
+            e["t"] = (datetime.datetime(2026, 12, 1) + datetime.timedelta(minutes=i)).isoformat(timespec="seconds")
+        dg.record_save(self.rd, es)
+        self.assertGreater(sum(len(x) for x in filler), dg.RECORD_CHARS)
+        new = "The app is published under the Apache 2.0 licence"
+        self.fake([BLOCKED], [("OK", .1, {"claim": .9, "labeled": .0, "user_said": .95})])
+        rot, _ = dg.find_rot(self.tp, [new], "Write", src={new: self.doc("docs/short.md")})
+        self.assertTrue(ln in self.convos[1], "the matching decision was not shown to the judge")
+        self.assertEqual(rot, [])
 
     def test_no_second_call_without_live_entries(self):
         self.fake([BLOCKED])
