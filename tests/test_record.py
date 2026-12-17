@@ -784,6 +784,36 @@ class RecordUse(RecordUseBase):
         out = self.run_shell("printf 'Two doors for the staff\\n' >> docs/notes.md")
         self.assertEqual((out or {}).get("decision"), "block")
 
+    def test_line_the_shell_wrote_is_judged_though_an_edit_was_checked_beside_it(self):
+        # the command wrote a line, then an Edit's check read the doc with it: only what the Edit's check judged
+        # counts as checked, not every line the doc held
+        self.write("docs/notes.md", "# Notes\nOne door for everything\n")
+        calls = []
+
+        def edit_beside():
+            self.judge_as(("OK", .05, CLEAR), calls, "edit")
+            self.run_hook("PreToolUse", "Edit", {"file_path": self.doc("docs/notes.md"),
+                                                 "old_string": "One door for everything\n",
+                                                 "new_string": "One door for everything\nTwo doors for the staff\n"})
+            self.judge_as(BLOCKED, calls, "shell")
+        out = self.run_shell("printf 'Three doors in the yard\\n' >> docs/notes.md", during=edit_beside)
+        self.assertEqual((out or {}).get("decision"), "block")
+        self.assertIn(("Three doors in the yard",), {tuple(c[1]) for c in calls if c[0] == "shell"})
+
+    def test_lines_of_a_write_the_user_denied_are_judged_when_the_shell_writes_them(self):
+        text = "# Notes\nOne door for everything\n"
+        calls = []
+        self.judge_as(("OK", .05, CLEAR), calls, "write")
+        self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/notes.md"), "content": text})
+        with open(self.tp, "a") as f:  # the user said no in the permission prompt: the Write never ran
+            f.write(json.dumps({"type": "user", "toolDenialKind": "user_rejected", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"t{self.n}", "is_error": True,
+                 "content": "The user doesn't want to proceed with this tool use."}]}}) + "\n")
+        self.say("Not like that")
+        self.judge_as(BLOCKED, calls, "shell")
+        out = self.run_shell("printf '# Notes\\nOne door for everything\\n' > docs/notes.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+
     def test_shell_check_judges_again_when_the_doc_status_changed(self):
         # a line in a doc marked as a proposal means something else once that mark is gone
         text = "Status: Agent proposal - not approved by the user\n# Notes\nOne door for everything\n"

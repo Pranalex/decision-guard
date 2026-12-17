@@ -122,6 +122,7 @@ A doc changing while a shell command runs doesn't mean the agent wrote it. Git b
 | New words while this session's own code ran (inline `python -c`, `sed`/`awk`/`perl`, an AI CLI it drives, a script it wrote) | yes |
 | Git history from before the command: switch, checkout, reset, restore, stash, merge, rebase, pull, clone, worktree | no |
 | Another doc's earlier copy (`cp`, `mv`, scripts that merge files) | no |
+| A line a Write/Edit's check let through in the same doc this session (also when both ran at the same time), with the doc's status unchanged and the write not denied | no |
 | Another session typed it, and that session runs this guard (or its log existed before the command) | no (that session's guard judges it) |
 | New text when only programs this session didn't write ran (`curl`, `npm`, `git`, a project's own scripts, an editor) | no |
 | A file a download tool saved (`curl -o`, `wget -O`, `curl ... > x.md`, by its exact path), even while this session's code ran beside it, unless that code names the file, ran in the same command, or this session's words went into the download | no |
@@ -191,7 +192,7 @@ Environment variables:
 - New doc lines and the packed conversation are **sent to OpenRouter** and the model provider. The request asks providers not to keep data (`data_collection: deny`).
 - Common secret formats (API keys, tokens, passwords, private keys) are scrubbed before sending.
 - You pay with your own OpenRouter key. The model is only called when doc lines are new; a hook run with nothing new (most shell commands) costs nothing.
-- **No paying twice:** a line judged OK is remembered for the session (as a fingerprint, not the text) and not sent again, in any file, until you say or answer something new. Then it is judged again with your new words. Flagged lines are judged every time.
+- **No paying twice:** a line judged OK is remembered for the session (as a fingerprint, not the text) and not sent again, in any file, until you say or answer something new. Then it is judged again with your new words. Ticking boxes doesn't count as new: an answer to tick boxes only (every question multi-select, nothing typed) only approves (a tick box worded as a change, like "Drop X", counts the same). Flagged lines are judged every time.
 - Every paid run is logged with its cost, number of API calls, seconds and file paths, including runs that stop partway. See where the money goes: `python3 guards/cost_report.py --days 7` from a copy of this repo (by day, trigger, file, session; big runs listed first).
 - Tip: a daily spending cap on the OpenRouter key limits surprises. Hitting it makes the guard fail open (writes go through with a warning) until it resets; lines written meanwhile are checked after that, within 24 hours.
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5
+
+- Fixed: a long line is judged in pieces, but the block message showed only its start, so agents blamed the wrong text (often the user's own quote at the start). It now also shows the start of the part that was flagged.
+- Fixed: answering the guard's tick boxes reset the lines already judged OK, so a write retried after the answer was judged all over again and the judge could flag lines it had let through a minute earlier. An answer to tick boxes only (every question multi-select, nothing typed) no longer resets them. A one-choice answer, a box mixing both, or any typed words still do. Known limit: a tick box the agent words as a change ("Drop X") counts the same, so taking a line back that way is not caught when that line is written again.
+- Fixed: when an Edit and a shell command ran at the same time, the shell check judged every line of the doc again. The lines a Write/Edit's check let through are now noted for that doc, and the shell check skips them while the doc still holds them and its status is unchanged. Lines the doc held from elsewhere are never noted, a write the user denied doesn't count, and a line the shell removes leaves the note, so writing it back is judged.
+
 ## 0.3.4
 
 - Fixed: after a busy day the record stopped helping. When a line was blocked, the judge was shown only the newest saved decisions that fit its 12,000-character limit, so a decision made a few hours earlier was cut, and lines the user had decided were asked about again. Now a quarter of the space goes to the newest saved decisions, then to the ones that share the most telling words with the blocked lines (words most saved decisions hold do not count), then to the newest again.

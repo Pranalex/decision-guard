@@ -2155,6 +2155,7 @@ class OwnIndex:
             c.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v)")
             c.execute("BEGIN IMMEDIATE")  # one hook at a time adds records
             stop = time.time() + INDEX_SECONDS
+            self.complete = True  # every log read to its end (false if time ran out)
             for f in logs:
                 row = c.execute("SELECT v FROM meta WHERE k=?", ("off:" + f,)).fetchone()
                 off = row[0] if row else 0
@@ -2173,9 +2174,11 @@ class OwnIndex:
                         c.executemany("INSERT INTO units VALUES (?,?,?)", [(_fp(k), t, rid) for k in keys])
                         c.executemany("INSERT INTO wrote VALUES (?,?)", [(_fp(n), rid) for n in names])
                     if time.time() > stop:
+                        self.complete = False
                         break  # the rest is added at the next command
                 c.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", ("off:" + f, off))
                 if time.time() > stop:
+                    self.complete = False
                     break
             c.execute("COMMIT")
         except Exception as e:  # no index: lines are traced without "typed earlier" (judged more, never less)
@@ -2190,6 +2193,17 @@ class OwnIndex:
         row = self.db.execute(f"SELECT min(t) FROM units WHERE k IN ({q}) "
                               "AND id NOT IN (SELECT id FROM cancelled)", fps).fetchone()
         return row[0] if row else None
+
+    def denied(self, ids):
+        """The tool calls among `ids` the user or a hook denied (they never ran); None if that can't be told."""
+        if not self.db or not getattr(self, "complete", False):
+            return None
+        ids, out = list(ids), set()
+        for k in range(0, len(ids), 500):
+            part = ids[k:k + 500]
+            q = ",".join("?" * len(part))
+            out |= {r[0] for r in self.db.execute(f"SELECT id FROM cancelled WHERE id IN ({q})", part)}
+        return out
 
     def __contains__(self, name):
         if not self.db:
@@ -3164,51 +3178,67 @@ def text_after(tool, ti):
     return text
 
 
-def note_tool_write(session_id, path, text):
-    """A Write/Edit the guard let through: every line of the doc as it leaves it, and the doc's status. A shell
-    command running at the same time or later then doesn't judge those lines again (see _drop_tool_written)."""
+def note_tool_write(session_id, path, judged, after, tid):
+    """A Write/Edit the guard let through: the lines its check judged OK (`judged`), each with its tool call `tid`,
+    and the doc's status. A shell command at the same time or later doesn't judge them again in this doc (see
+    _drop_tool_written). Lines noted earlier stay while the doc still holds them (`after`: its text once this
+    write is done) and its status is the same. Lines the doc only held from disk are never noted: a shell command
+    may have just written them."""
     d = session_dir(session_id)
+    st = doc_status(after)
+    now = {_line_hash(x) for x in after.splitlines()}
     with locked(d):
         note = load(d, TOOL_NOTE, {})
         p = os.path.realpath(path)
-        note.pop(p, None)  # newest last, so the oldest goes first when there are too many
-        note[p] = {"status": doc_status(text), "keys": sorted({_line_hash(x) for x in text.splitlines() if x.strip()})}
-        for old in list(note)[:-TOOL_NOTE_DOCS]:
-            del note[old]
+        old = note.pop(p, None) or {}  # newest last, so the oldest goes first when there are too many
+        keep = {h: t for h, t in (old.get("lines") or {}).items() if h in now} if old.get("status") == st else {}
+        keep.update({_line_hash(ln): tid for ln in judged})
+        note[p] = {"status": st, "lines": keep}
+        for gone in list(note)[:-TOOL_NOTE_DOCS]:
+            del note[gone]
         save_json(d, TOOL_NOTE, note)
 
 
-def _drop_tool_written(d, lines, src, ctx):
-    """The lines a checked Write/Edit of this session put in the same doc, its status unchanged: not judged again.
-    A line the docs this command changed no longer hold leaves the note, so writing it back later is judged. Call
-    with the session locked. Returns (lines left, how many were dropped)."""
-    note = load(d, TOOL_NOTE, {})
-    if not note or not lines and not ctx.get("changed"):
+def _drop_tool_written(d, lines, src, ctx, transcript_path):
+    """The lines a checked Write/Edit of this session put in the same doc, its status unchanged and the call not
+    denied by the user: not judged again. A line the docs this command changed no longer hold leaves the note, so
+    writing it back later is judged. If denied calls can't be told, nothing is dropped. Returns (lines left, how
+    many were dropped)."""
+    if not lines and not ctx.get("changed"):
         return lines, 0
-    texts, dirty = {}, False
+    note = load(d, TOOL_NOTE, {})
+    if not note:
+        return lines, 0
+    ids = {t for n in note.values() for t in (n.get("lines") or {}).values()}
+    denied = OwnIndex(d, session_logs(transcript_path)).denied(ids) if ids else set()
+    if denied is None:
+        return lines, 0
+    texts = {}
 
     def text(p):
         if p not in texts:
             texts[p] = read_text(p)
         return texts[p]
-    for p in ctx.get("changed", []):
-        n = note.get(os.path.realpath(p))
-        if n:
-            t = text(p)
-            now = {_line_hash(x) for x in t.splitlines()} if t is not None else set()
-            k = [h for h in n["keys"] if h in now]
-            if len(k) != len(n["keys"]):
-                n["keys"], dirty = k, True
-    keys = {p: set(n["keys"]) for p, n in note.items()}
+    with locked(d):
+        note, dirty = load(d, TOOL_NOTE, {}), False
+        for p in ctx.get("changed", []):
+            n = note.get(os.path.realpath(p))
+            if n:
+                t = text(p)
+                now = {_line_hash(x) for x in t.splitlines()} if t is not None else set()
+                k = {h: tid for h, tid in (n.get("lines") or {}).items() if h in now}
+                if len(k) != len(n.get("lines") or {}):
+                    n["lines"], dirty = k, True
+        if dirty:
+            save_json(d, TOOL_NOTE, note)
     keep = []
     for ln in lines:
         p = src.get(ln, "")
-        rp = os.path.realpath(p) if p else ""
-        if rp in note and _line_hash(ln) in keys[rp] and doc_status(text(p) or "") == note[rp]["status"]:
+        n = note.get(os.path.realpath(p)) if p else None
+        tid = (n.get("lines") or {}).get(_line_hash(ln)) if n else None
+        if tid is not None and tid not in denied and doc_status(text(p) or "") == n.get("status"):
             continue
         keep.append(ln)
-    if dirty:
-        save_json(d, TOOL_NOTE, note)
     return keep, len(lines) - len(keep)
 
 
@@ -3228,14 +3258,14 @@ def _bash_post(data):
     cwd, cmd = data.get("cwd") or os.getcwd(), (data.get("tool_input") or {}).get("command", "")
     with locked(d):
         lines, src, since, ctx = bash_post_diff(d, cwd, cmd, data.get("tool_use_id") or "?", data)
-        try:
-            lines, by_tool = _drop_tool_written(d, lines, src, ctx)
-        except Exception as e:  # can't tell: judge them all, as before
-            by_tool = 0
-            log({"error": f"tool note: {type(e).__name__}: {e}"[:200], "session": sess})
         queued = load(d, "pending.json", [])
         if queued:
             save_json(d, "pending.json", [])
+    try:
+        lines, by_tool = _drop_tool_written(d, lines, src, ctx, data.get("transcript_path", ""))
+    except Exception as e:  # can't tell: judge them all, as before
+        by_tool = 0
+        log({"error": f"tool note: {type(e).__name__}: {e}"[:200], "session": sess})
     try:
         kinds = trace(data, d, lines, src, ctx) if lines else {}
     except Exception as e:  # tracing failed: judge every line (the old behaviour), never lose them
@@ -3553,7 +3583,7 @@ def main():
             try:
                 after = text_after(tool, ti)
                 if after is not None:
-                    note_tool_write(data["session_id"], where, after)
+                    note_tool_write(data["session_id"], where, lines, after, data.get("tool_use_id") or "?")
             except Exception as e:  # the note only saves judging later: never let it fail the write
                 log({"error": f"tool note: {type(e).__name__}: {e}"[:200], "session": data["session_id"][:8]})
         if rot:
