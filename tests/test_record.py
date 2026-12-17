@@ -737,6 +737,65 @@ class RecordUse(RecordUseBase):
         self.assertEqual((out or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
         self.assertEqual(len(self.convos), 1)  # the record was not used
 
+    def say(self, text):
+        with open(self.tp, "a") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+
+    def judge_as(self, verdict, calls, tag):
+        def judge_fake(convo, lines, **k):
+            calls.append((tag, list(lines)))
+            return [verdict for _ in lines], 0.001
+        judge.judge = judge_fake
+
+    def test_shell_check_skips_lines_a_checked_write_put_in_the_doc(self):
+        # a Write and a shell command ran at the same time: the shell check found the doc changed and judged every
+        # line again, though the Write's check had just let them through, and flagged lines it had accepted
+        text = "# Notes\nOne door for everything\nTwo doors for the staff\n"
+        calls = []
+        self.judge_as(("OK", .05, CLEAR), calls, "write")
+        self.assertIsNone(self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/notes.md"), "content": text}))
+        self.say("Looks good")  # the user said something since: lines judged OK before count for nothing now
+        self.judge_as(BLOCKED, calls, "shell")
+        out = self.run_shell("echo hi > /dev/null", during=lambda: self.write("docs/notes.md", text))
+        self.assertIsNone(out)
+        self.assertEqual([c for c in calls if c[0] == "shell"], [])
+
+    def test_shell_check_still_judges_what_the_shell_added(self):
+        text = "# Notes\nOne door for everything\n"
+        calls = []
+        self.judge_as(("OK", .05, CLEAR), calls, "write")
+        self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/notes.md"), "content": text})
+        self.write("docs/notes.md", text)
+        self.judge_as(BLOCKED, calls, "shell")
+        out = self.run_shell("printf 'Three doors in the yard\\n' >> docs/notes.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+        self.assertEqual({tuple(c[1]) for c in calls if c[0] == "shell"}, {("Three doors in the yard",)})
+
+    def test_line_the_shell_removed_is_judged_when_it_comes_back(self):
+        # the user took a line back and the agent's script removed it: writing it again later is checked
+        text = "# Notes\nOne door for everything\nTwo doors for the staff\n"
+        calls = []
+        self.judge_as(("OK", .05, CLEAR), calls, "write")
+        self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/notes.md"), "content": text})
+        self.write("docs/notes.md", text)
+        self.run_shell("sed -i.bak '/Two doors/d' docs/notes.md && rm docs/notes.md.bak")
+        self.say("No, one door only")
+        self.judge_as(BLOCKED, calls, "shell")
+        out = self.run_shell("printf 'Two doors for the staff\\n' >> docs/notes.md")
+        self.assertEqual((out or {}).get("decision"), "block")
+
+    def test_shell_check_judges_again_when_the_doc_status_changed(self):
+        # a line in a doc marked as a proposal means something else once that mark is gone
+        text = "Status: Agent proposal - not approved by the user\n# Notes\nOne door for everything\n"
+        calls = []
+        self.judge_as(("OK", .05, CLEAR), calls, "write")
+        self.run_hook("PreToolUse", "Write", {"file_path": self.doc("docs/notes.md"), "content": text})
+        self.say("Looks good")
+        self.judge_as(BLOCKED, calls, "shell")
+        out = self.run_shell("echo hi > /dev/null",
+                             during=lambda: self.write("docs/notes.md", "# Notes\nOne door for everything\n"))
+        self.assertEqual((out or {}).get("decision"), "block")
+
     def test_shell_copy_of_a_live_decision_passes(self):
         self.saved_record(["One door for everything"], doc="docs/long.md")
         self.fake_reads_record()

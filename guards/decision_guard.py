@@ -3142,6 +3142,76 @@ def record_check_after(cwd):
         return None
 
 
+TOOL_NOTE = "tool-written.json"  # session file: doc -> its lines (hashed) as a checked Write/Edit left it
+TOOL_NOTE_DOCS = 200
+
+
+def _line_hash(ln):
+    return hashlib.sha1(fkey(ln).encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def text_after(tool, ti):
+    """The doc's whole text once this Write/Edit/MultiEdit is done (None if it can't be told)."""
+    if tool == "Write":
+        return ti.get("content", "")
+    path = ti.get("file_path", "")
+    text = read_text(path) if os.path.isfile(path) else ""
+    if text is None:
+        return None
+    for e in ti.get("edits") or [ti]:
+        old, new = e.get("old_string", ""), e.get("new_string", "")
+        text = text.replace(old, new) if e.get("replace_all") else text.replace(old, new, 1)
+    return text
+
+
+def note_tool_write(session_id, path, text):
+    """A Write/Edit the guard let through: every line of the doc as it leaves it, and the doc's status. A shell
+    command running at the same time or later then doesn't judge those lines again (see _drop_tool_written)."""
+    d = session_dir(session_id)
+    with locked(d):
+        note = load(d, TOOL_NOTE, {})
+        p = os.path.realpath(path)
+        note.pop(p, None)  # newest last, so the oldest goes first when there are too many
+        note[p] = {"status": doc_status(text), "keys": sorted({_line_hash(x) for x in text.splitlines() if x.strip()})}
+        for old in list(note)[:-TOOL_NOTE_DOCS]:
+            del note[old]
+        save_json(d, TOOL_NOTE, note)
+
+
+def _drop_tool_written(d, lines, src, ctx):
+    """The lines a checked Write/Edit of this session put in the same doc, its status unchanged: not judged again.
+    A line the docs this command changed no longer hold leaves the note, so writing it back later is judged. Call
+    with the session locked. Returns (lines left, how many were dropped)."""
+    note = load(d, TOOL_NOTE, {})
+    if not note or not lines and not ctx.get("changed"):
+        return lines, 0
+    texts, dirty = {}, False
+
+    def text(p):
+        if p not in texts:
+            texts[p] = read_text(p)
+        return texts[p]
+    for p in ctx.get("changed", []):
+        n = note.get(os.path.realpath(p))
+        if n:
+            t = text(p)
+            now = {_line_hash(x) for x in t.splitlines()} if t is not None else set()
+            k = [h for h in n["keys"] if h in now]
+            if len(k) != len(n["keys"]):
+                n["keys"], dirty = k, True
+    keys = {p: set(n["keys"]) for p, n in note.items()}
+    keep = []
+    for ln in lines:
+        p = src.get(ln, "")
+        rp = os.path.realpath(p) if p else ""
+        if rp in note and _line_hash(ln) in keys[rp] and doc_status(text(p) or "") == note[rp]["status"]:
+            continue
+        keep.append(ln)
+    if dirty:
+        save_json(d, TOOL_NOTE, note)
+    return keep, len(lines) - len(keep)
+
+
 def bash_post(data):
     msg = record_check_after(data.get("cwd") or os.getcwd())
     out = _bash_post(data)
@@ -3158,6 +3228,11 @@ def _bash_post(data):
     cwd, cmd = data.get("cwd") or os.getcwd(), (data.get("tool_input") or {}).get("command", "")
     with locked(d):
         lines, src, since, ctx = bash_post_diff(d, cwd, cmd, data.get("tool_use_id") or "?", data)
+        try:
+            lines, by_tool = _drop_tool_written(d, lines, src, ctx)
+        except Exception as e:  # can't tell: judge them all, as before
+            by_tool = 0
+            log({"error": f"tool note: {type(e).__name__}: {e}"[:200], "session": sess})
         queued = load(d, "pending.json", [])
         if queued:
             save_json(d, "pending.json", [])
@@ -3167,6 +3242,8 @@ def _bash_post(data):
         log({"error": f"trace: {e}"[:300], "session": sess})
         kinds = {ln: "code" for ln in lines}
     lines = [ln for ln in lines if kinds.get(ln) in ("own", "code")]
+    if by_tool:
+        log({"session": sess, "skipped_checked_by_write": by_tool})
     now, retry, gave_up = time.time(), [], []
     follow_until = now + 1.5
     for e in queued:
@@ -3471,6 +3548,14 @@ def main():
                     src = before = None
         rot, _ = find_rot(data.get("transcript_path", ""), lines, tool,
                           files=[where] if where and where != tool else None, src=src, before=before)
+        if not rot and tool in ("Write", "Edit", "MultiEdit") and data.get("session_id") \
+                and where.lower().endswith(DOC_EXT) and not in_temp(where):
+            try:
+                after = text_after(tool, ti)
+                if after is not None:
+                    note_tool_write(data["session_id"], where, after)
+            except Exception as e:  # the note only saves judging later: never let it fail the write
+                log({"error": f"tool note: {type(e).__name__}: {e}"[:200], "session": data["session_id"][:8]})
         if rot:
             saved_cancel(data)
             print(json.dumps({"hookSpecificOutput": {
