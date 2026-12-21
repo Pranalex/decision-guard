@@ -3,7 +3,7 @@
 Used by bench/bench.py (testing) and guards/decision_guard.py (the hook), so both
 always run the exact same questions. Talks to OpenRouter's Decisions API.
 """
-import json, os, re, time, urllib.error, urllib.request
+import http.client, json, os, re, ssl, time, urllib.error, urllib.request
 
 # Secret scrubber: runs on everything before it leaves the machine.
 # Common secret formats: key=value pairs, CLI flags, URL passwords, bearer tokens, and known key prefixes.
@@ -27,6 +27,10 @@ REDACTIONS = [
 RETRY_WAITS = (2, 4, 8, 16)
 RETRY_ROOM = 3
 BUSY_CODES = (429, 502, 503, 504)
+# A dropped connection (reset, refused, no network, a reply cut off) is tried again after these waits: short ones,
+# since with no network at all every write would sit through them. If it still fails, calls to that model fail at
+# once for BUSY_SECONDS, as for a busy model.
+DROP_WAITS = (1, 3)
 # After a model stays busy through every retry, calls to it for BUSY_SECONDS fail at once (or go straight to the
 # backup model) instead of each hook waiting out its own retries. BUSY_FILE (set by the guard) is the base path
 # of one stamp file per model, shared across hooks and sessions.
@@ -51,6 +55,14 @@ class JudgeUnavailable(RuntimeError):
 class JudgeBusy(JudgeUnavailable):
     """The service turned the call away (rate limit, overloaded). Not the content's fault, and not a failed
     try at judging it: lines waiting for a check keep their tries."""
+
+
+class JudgeDropped(JudgeBusy):
+    """The connection failed before the whole answer was in. Like a busy service: not the content's fault, not a try."""
+
+
+class JudgeTimeout(JudgeUnavailable):
+    """Connected, but no answer within the call's time limit: a slow service, or too little time given."""
 
 
 class JudgeOverBudget(JudgeBusy):
@@ -124,6 +136,13 @@ def api_key():
     return k
 
 
+def _error_text(e):
+    try:
+        return e.read()[:200].decode(errors="ignore")
+    except (OSError, http.client.HTTPException):  # the connection dropped inside the error reply: the code is enough
+        return "(reply cut off)"
+
+
 def post(body, timeout=120):
     key = api_key()
     if not key:
@@ -135,13 +154,16 @@ def post(body, timeout=120):
         raise JudgeOverBudget(f"the key's spending limit was reached under {BUDGET_SECONDS}s ago; not retried yet")
     if busy_recently(body.get("model")):
         raise JudgeBusy(f"{body.get('model')} was busy (rate limited) under {BUSY_SECONDS}s ago; not retried yet")
-    deadline, waits = time.time() + timeout, list(RETRY_WAITS)
+    dropped = f"{body.get('model')}:connection"
+    if busy_recently(dropped):
+        raise JudgeDropped(f"network: the connection to {body.get('model')} failed under {BUSY_SECONDS}s ago; not retried yet")
+    deadline, waits, drop_waits = time.time() + timeout, list(RETRY_WAITS), list(DROP_WAITS)
     while True:
         try:
             with urllib.request.urlopen(req, timeout=max(1, deadline - time.time())) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
-            msg = f"HTTP {e.code}: {e.read()[:200].decode(errors='ignore')}"
+            msg = f"HTTP {e.code}: {_error_text(e)}"
             if e.code in (400, 413, 422):  # the request itself (our content) was refused
                 raise ContentRejected(msg)
             if over_budget(e.code, msg):
@@ -161,8 +183,19 @@ def post(body, timeout=120):
             raise JudgeUnavailable(msg)
         except ValueError as e:  # body was not JSON
             raise JudgeUnavailable(f"unreadable response: {e}")
-        except (urllib.error.URLError, OSError) as e:
-            raise JudgeUnavailable(f"network: {e}")
+        except TimeoutError as e:  # connected, no answer (a failed connect or handshake comes as a URLError)
+            raise JudgeTimeout(f"network: {e}")
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+                raise JudgeUnavailable(f"network: {e}")  # a setup problem: trying again doesn't help
+            if drop_waits:
+                wait = drop_waits.pop(0)
+                if time.time() + wait + RETRY_ROOM <= deadline:
+                    time.sleep(wait)
+                    continue
+            else:
+                mark_busy(dropped)
+            raise JudgeDropped(f"network: {e}")
 
 
 def questions_for(line, prefix=""):
@@ -231,10 +264,11 @@ def judge_any(conversation, lines, model=DEFAULT_MODEL, backup=None, batched=Tru
         raise main
     try:
         return judge(conversation, lines, model=backup, batched=batched, timeout=left, detail=detail) + (backup,)
-    except JudgeBusy as e:
-        raise main if isinstance(main, JudgeBusy) else JudgeUnavailable(f"{main}; backup {backup}: {e}")
     except JudgeUnavailable as e:
-        raise JudgeUnavailable(f"{main}; backup {backup}: {e}")
+        if isinstance(main, JudgeBusy) and isinstance(e, JudgeBusy):
+            raise main
+        both = isinstance(main, JudgeTimeout) and isinstance(e, JudgeTimeout)
+        raise (JudgeTimeout if both else JudgeUnavailable)(f"{main}; backup {backup}: {e}")
     except ContentRejected as e:
         if "does not exist" in str(e) or "not a valid model" in str(e):
             raise JudgeUnavailable(f"{main}; backup model {backup} not found: {str(e)[:120]}")  # a setting, not content

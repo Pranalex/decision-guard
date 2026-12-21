@@ -88,6 +88,7 @@ MAX_LINES = 600           # more pieces than this in one write: denied ("write i
 LINE_CHARS = 1000         # longer lines are split into pieces of about this size; every piece is judged
 HEAD_CHARS = 150          # later pieces of a long line carry its opening words (where "Proposal:" labels sit)
 JUDGE_SECONDS = 70        # stop before Claude Code's 90-second hook timeout kills the hook silently
+SLOW_CALL_SECONDS = 15    # a judge call this long is a slow or hung service (normal: about 2), not a big write
 HOOK_SECONDS = 82         # the whole hook (tracing + judging) ends by then
 HOOK_T0 = time.time()     # when this hook run started
 PENDING_HOURS = 24        # lines that could not be judged are retried at the next shell command this long...
@@ -1218,7 +1219,8 @@ def record_second_pass(convo, rot, src, before, start, rec):
 
 def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=None, before=None):
     """Judge lines; a line is rot if any of its pieces is judged BLOCK. Returns (rot, cost).
-    leftover=None (writes not made yet): more than MAX_LINES pieces is refused; running out of time fails open.
+    leftover=None (writes not made yet): more than MAX_LINES pieces is refused, and so is a write too big to judge in
+    time; an outage or a slow service fails open.
     leftover=a list (shell writes, already on disk): lines past the limit or the deadline are added to it unjudged.
     files: the doc paths these lines come from (cost log only).
     src: {line: its doc's absolute path}. With it, a line the user clearly decided is saved in the decision record,
@@ -1255,33 +1257,39 @@ def find_rot(transcript_path, lines, where="", leftover=None, files=None, src=No
                                         "Write the document in smaller pieces.")
         items = [x for x in items if x[0] < done]
     start, flagged, cost, calls, failed, busy, by_backup = time.time(), {}, 0.0, 0, None, None, 0
+    slowest = 0.0  # seconds of the longest call: out of time with only quick calls = the write is too big
     probs = {}  # line index -> the judge's answers for each of its pieces (None: the judge gave none)
     try:
         for b in range(0, len(items), LINES_PER_CALL):
             left = _time_left(start)
             if left < 5:
-                if leftover is None:  # the judge works (earlier calls answered): the write is too big to check in time
+                if leftover is None and slowest < SLOW_CALL_SECONDS:  # the judge works: too big to check in time
                     raise judge.ContentRejected(f"only part of this write could be judged in {JUDGE_SECONDS}s; "
                                                 "write it in smaller pieces")
+                if leftover is None:  # one slow call ate the time: an outage, as below
+                    busy = f"the judge was too slow (one call took {slowest:.0f}s)"
+                    if not flagged:
+                        raise judge.JudgeTimeout(busy)
                 done = items[b][0]  # this line and later ones are not (fully) judged
                 break
-            batch = items[b:b + LINES_PER_CALL]
+            batch, asked = items[b:b + LINES_PER_CALL], time.time()
             try:
                 res, c, used = judge.judge_any(convo, [pc for _, pc in batch], model=MODEL, backup=BACKUP_MODEL,
                                                batched=True, timeout=left, detail=True)
-            except judge.JudgeBusy as e:
-                # the service turned us away partway: an outage, not the content's size. Keep what was judged:
-                # flagged lines are still reported; the rest waits (shell writes) or the write is let through
-                # with a warning (nothing flagged so far)
+            except judge.JudgeUnavailable as e:
+                slowest = max(slowest, time.time() - asked)
+                if b and leftover is None and isinstance(e, judge.JudgeTimeout) and slowest < SLOW_CALL_SECONDS:
+                    # quick calls used up the time and cut this one short: size, not an outage
+                    raise judge.ContentRejected("the time ran out partway through this write; "
+                                                "write it in smaller pieces")
+                # turned away, the connection dropped or the service failed partway: an outage, not the content's
+                # size. Keep what was judged: flagged lines are still reported; the rest waits (shell writes) or
+                # the write is let through with a warning (nothing flagged so far)
                 if b and (leftover is not None or flagged):
                     done, busy = items[b][0], str(e)[:120]
                     break
                 raise
-            except judge.JudgeUnavailable:
-                if b and leftover is None:  # earlier calls answered, so size, not an outage, ran out the clock
-                    raise judge.ContentRejected("the judge stopped answering partway through this write; "
-                                                "write it in smaller pieces")
-                raise
+            slowest = max(slowest, time.time() - asked)
             cost, calls, by_backup = cost + c, calls + 1, by_backup + (used != MODEL)
             for (i, pc), r in zip(batch, res):  # (verdict, p) or, with the judge's answers, (verdict, p, probs)
                 if r[0] == "BLOCK":
@@ -3617,6 +3625,10 @@ def main():
         if isinstance(e, judge.JudgeOverBudget):
             msg = "decision-guard: the OpenRouter key's spending limit is reached, so this was not checked" + (
                 "; its lines are checked after a later shell command, once the limit resets." if (unjudged and unjudged[1])
+                or tool == "Bash" else ".")
+        elif isinstance(e, judge.JudgeDropped):
+            msg = "decision-guard: the connection to the decision model dropped, so this was not checked" + (
+                "; its lines are checked after a later shell command." if (unjudged and unjudged[1])
                 or tool == "Bash" else ".")
         elif isinstance(e, judge.JudgeBusy):
             msg = "decision-guard: the decision model is busy (rate limited), so this was not checked" + (

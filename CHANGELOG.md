@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.6
+
+- Fixed: when the connection to the decision model dropped partway through a Write or Edit, the write was blocked with "write it in smaller pieces", whatever its size. The same drop on the first call let it through with a warning. Now both are an outage: lines already flagged are still reported, otherwise the write goes through with a warning and its lines are checked after a later shell command. The same goes for a service error, or a call of 15 seconds or more that uses up the time. A write that is really too big to check in time is still blocked.
+- Fixed: a dropped connection was never tried again with the same model. It is now retried after 1 and 3 seconds, then with the backup model. If that fails too, checks pause for 30 seconds, as for a busy service.
+- Fixed: dropped connections used up a waiting line's 3 tries, so after a short network outage lines were given up on and never checked. They no longer count. Known limit: calls that connect but get no answer still count.
+- Fixed: a reply cut off in the middle skipped the backup model.
+
 ## 0.3.5
 
 - Fixed: a long line is judged in pieces, but the block message showed only its start, so agents blamed the wrong text (often the user's own quote at the start). It now also shows the start of the part that was flagged.

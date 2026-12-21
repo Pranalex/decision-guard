@@ -3,7 +3,7 @@
 Nothing is sent anywhere: the network call and the wait are replaced by fakes.
 Run: python3 tests/test_retry.py
 """
-import email.message, io, json, os, sys, unittest, urllib.error
+import email.message, http.client, io, json, os, ssl, sys, unittest, urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guards"))
@@ -29,7 +29,7 @@ def ok():
     return Reply(json.dumps({"answers": {}}).encode())
 
 
-class Retry(unittest.TestCase):
+class Posts(unittest.TestCase):
     def run_post(self, replies, timeout=120):
         with mock.patch.object(j, "api_key", return_value="k"), \
              mock.patch.object(j.urllib.request, "urlopen", side_effect=replies) as net, \
@@ -40,6 +40,16 @@ class Retry(unittest.TestCase):
                 out = e
         return out, net.call_count, [c.args[0] for c in sleep.call_args_list]
 
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="dg-retry-")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class Retry(Posts):
     def test_429_then_answer_is_retried(self):
         out, tries, waits = self.run_post([http_error(429), ok()])
         self.assertEqual(out, {"answers": {}})
@@ -141,13 +151,89 @@ class Retry(unittest.TestCase):
             self.assertNotIsInstance(out, j.JudgeBusy)
             self.assertFalse(os.path.exists(j.busy_path(":budget")))  # other calls are not paused
 
-    def setUp(self):
-        import tempfile
-        self.tmp = tempfile.mkdtemp(prefix="dg-retry-")
 
-    def tearDown(self):
-        import shutil
-        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class CutReply(Reply):
+    """The connection drops in the middle of the reply."""
+
+    def read(self, *a):
+        raise http.client.IncompleteRead(b'{"answers"', 5000)
+
+
+def drops():
+    """Every way a connection fails before the whole reply is in."""
+    return [urllib.error.URLError(ConnectionResetError(54, "Connection reset by peer")),
+            ConnectionResetError(54, "Connection reset by peer"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")),
+            urllib.error.URLError(OSError(8, "nodename nor servname provided, or not known")),
+            urllib.error.URLError(TimeoutError("_ssl.c:1126: The handshake operation timed out")),
+            CutReply()]
+
+
+class Dropped(Posts):
+    """A dropped connection is tried again after a short wait; it is an outage, never the content's fault."""
+
+    def test_dropped_then_answer_is_retried(self):
+        for d in drops():
+            out, tries, waits = self.run_post([d, ok()])
+            self.assertEqual((out, tries, waits), ({"answers": {}}, 2, [j.DROP_WAITS[0]]), repr(d))
+
+    def test_dropped_every_time_is_an_outage_and_shared(self):
+        for i, d in enumerate(drops()):
+            with mock.patch.object(j, "BUSY_FILE", os.path.join(self.tmp, f"drop{i}")):
+                out, tries, waits = self.run_post([d] * 10)
+                self.assertIsInstance(out, j.JudgeDropped, repr(d))
+                self.assertIsInstance(out, j.JudgeBusy)  # waiting lines keep their tries
+                self.assertEqual((tries, waits), (len(j.DROP_WAITS) + 1, list(j.DROP_WAITS)))
+                out2, tries2, _ = self.run_post([ok()])  # the next hook doesn't wait out its own retries
+                self.assertIsInstance(out2, j.JudgeDropped)
+                self.assertEqual(tries2, 0)
+                self.assertFalse(j.busy_recently("m"))  # not reported as "rate limited"
+
+    def test_dropped_with_no_time_left_is_not_retried_or_shared(self):
+        with mock.patch.object(j, "BUSY_FILE", os.path.join(self.tmp, "drop")):
+            out, tries, waits = self.run_post([ConnectionResetError(54, "reset"), ok()], timeout=3)
+            self.assertIsInstance(out, j.JudgeDropped)
+            self.assertEqual((tries, waits), (1, []))
+            self.assertEqual(self.run_post([ok()])[1], 1)
+
+    def test_no_answer_in_time_is_a_timeout_not_a_drop(self):
+        out, tries, waits = self.run_post([TimeoutError("The read operation timed out"), ok()])
+        self.assertIsInstance(out, j.JudgeTimeout)
+        self.assertNotIsInstance(out, j.JudgeBusy)
+        self.assertEqual((tries, waits), (1, []))  # it already had the whole time limit
+
+    def test_bad_certificate_is_not_retried(self):  # a setup problem: waiting doesn't fix it
+        out, tries, waits = self.run_post([urllib.error.URLError(ssl.SSLCertVerificationError(1, "bad cert")), ok()])
+        self.assertIsInstance(out, j.JudgeUnavailable)
+        self.assertNotIsInstance(out, j.JudgeBusy)
+        self.assertEqual((tries, waits), (1, []))
+
+    def test_error_reply_cut_off_keeps_its_code(self):
+        e = http_error(503)
+        e.read = mock.Mock(side_effect=ConnectionResetError(54, "reset"))
+        out, tries, _ = self.run_post([e, ok()])
+        self.assertEqual((out, tries), ({"answers": {}}, 2))
+
+
+class DroppedBackup(unittest.TestCase):
+    def ask(self, main, backup, timeout=60):
+        def fake(convo, lines, model=None, **k):
+            raise main if model == "main" else backup
+        with mock.patch.object(j, "judge", fake):
+            try:
+                j.judge_any("c", ["x"], model="main", backup="backup", timeout=timeout)
+            except Exception as e:
+                return e
+
+    def test_only_two_timeouts_make_a_timeout(self):
+        t, d, down = j.JudgeTimeout("network: timed out"), j.JudgeDropped("network: reset"), j.JudgeUnavailable("HTTP 500")
+        self.assertIsInstance(self.ask(t, t), j.JudgeTimeout)
+        for main, backup in ((t, d), (d, t), (t, down), (down, t), (d, d)):
+            self.assertNotIsInstance(self.ask(main, backup), j.JudgeTimeout, (main, backup))
+        self.assertIsInstance(self.ask(d, d), j.JudgeDropped)
 
 
 if __name__ == "__main__":

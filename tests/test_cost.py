@@ -201,7 +201,7 @@ class CostLog(unittest.TestCase):
                 raise judge.JudgeUnavailable("network down")
             return [("OK", 0.1)] * len(lines), 0.01
         judge.judge = fake
-        with self.assertRaises(judge.ContentRejected):
+        with self.assertRaises(judge.JudgeUnavailable):
             dg.find_rot(self.tp, [f"line number {i} here" for i in range(45)], "Write", files=["/a/plan.md"])
         r = self.logged()[-1]
         self.assertEqual((r["calls"], round(r["cost"], 4), r["lines"]), (1, 0.01, 0))
@@ -367,6 +367,102 @@ class Busy(CostLog):
                 "cwd": repo, "transcript_path": self.tp, "tool_input": {"command": "true"}}
         for _ in range(5):  # five commands while the service is busy: the line is never given up on
             with self.assertRaises(judge.JudgeBusy):
+                dg.bash_post(data)
+        self.assertEqual([e["tries"] for e in dg.load(d, "pending.json", [])], [1])
+
+
+class Outage(CostLog):
+    """The connection drops, or the service fails, partway through: an outage too. Only a write whose calls were
+    answered at normal speed until the time ran out is too big."""
+
+    LINES = [f"line number {i} here" for i in range(45)]
+
+    def setUp(self):
+        super().setUp()
+        self.clock, self.real_time = [0.0], dg.time
+        clock = self.clock
+
+        class Clock:  # each fake call moves the time on by itself
+            def __getattr__(self, name):
+                return getattr(self_time, name)
+
+            @staticmethod
+            def time():
+                return self_time.time() + clock[0]
+        self_time = self.real_time
+        dg.time = Clock()
+
+    def tearDown(self):
+        dg.time = self.real_time
+        super().tearDown()
+
+    def calls_take(self, *steps, block=()):
+        """steps: (seconds the call takes, error or None), one per call; the last one repeats."""
+        self.calls = self.clock[0] = 0
+
+        def fake(convo, lines, **k):
+            secs, err = steps[min(self.calls, len(steps) - 1)]
+            self.calls += 1
+            self.clock[0] += secs
+            if err:
+                raise err
+            return [("BLOCK" if l in block else "OK", 0.9) for l in lines], 0.01
+        judge.judge = fake
+
+    def test_write_dropped_partway_is_never_too_big(self):
+        for err in (judge.JudgeDropped("network: reset"), judge.JudgeUnavailable("HTTP 500: oops")):
+            self.calls_take((2, None), (1, err))
+            with self.assertRaises(judge.JudgeUnavailable) as cm:  # main(): let through with a warning, queued
+                dg.find_rot(self.tp, self.LINES, "Write")
+            self.assertIs(cm.exception, err)
+
+    def test_write_dropped_partway_flagged_lines_still_denied(self):
+        for err in (judge.JudgeDropped("network: reset"), judge.JudgeUnavailable("HTTP 500: oops")):
+            self.calls_take((2, None), (1, err), block={"line number 3 here"})
+            rot, _ = dg.find_rot(self.tp, self.LINES, "Write")
+            self.assertEqual([ln for ln, _ in rot], ["line number 3 here"])
+
+    def test_shell_dropped_partway_keeps_judged_part(self):
+        self.calls_take((2, None), (1, judge.JudgeUnavailable("HTTP 500: oops")))
+        left = []
+        rot, _ = dg.find_rot(self.tp, self.LINES, "bash: x.md", leftover=left)
+        self.assertEqual((rot, len(left), self.logged()[-1]["lines"]), ([], 15, 30))
+
+    def test_hung_call_is_an_outage(self):  # the call had plenty of time and never answered
+        self.calls_take((2, None), (68, judge.JudgeTimeout("network: The read operation timed out")))
+        with self.assertRaises(judge.JudgeTimeout):
+            dg.find_rot(self.tp, self.LINES, "Write")
+
+    def test_slow_call_that_used_up_the_time_is_an_outage(self):
+        self.calls_take((68, None))
+        with self.assertRaises(judge.JudgeTimeout):
+            dg.find_rot(self.tp, self.LINES, "Write")
+        self.calls_take((68, None), block={"line number 3 here"})
+        rot, _ = dg.find_rot(self.tp, self.LINES, "Write")
+        self.assertEqual([ln for ln, _ in rot], ["line number 3 here"])
+
+    def test_too_big_for_the_time_is_still_refused(self):
+        many = [f"line number {i} here" for i in range(300)]
+        self.calls_take((9, None))  # 8 calls answered at normal speed, the time is up
+        with self.assertRaises(judge.ContentRejected):
+            dg.find_rot(self.tp, many, "Write")
+        # the same, with the last call cut short by the time limit
+        self.calls_take(*[(9, None)] * 7, (7, judge.JudgeTimeout("network: The read operation timed out")))
+        with self.assertRaises(judge.ContentRejected):
+            dg.find_rot(self.tp, many, "Write")
+
+    def test_queued_lines_keep_their_tries_when_dropped(self):
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(repo)
+        doc = os.path.join(repo, "a.md")
+        open(doc, "w").write("# A\nPending: rollout plan agreed\n")
+        d = dg.session_dir("s1")
+        dg.add_pending(d, [{"line": "Pending: rollout plan agreed", "path": doc, "t": dg.time.time(), "tries": 1}])
+        self.calls_take((0, judge.JudgeDropped("network: reset")))
+        data = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": "s1", "tool_use_id": "t1",
+                "cwd": repo, "transcript_path": self.tp, "tool_input": {"command": "true"}}
+        for _ in range(5):  # five commands while the network is down: the line is never given up on
+            with self.assertRaises(judge.JudgeDropped):
                 dg.bash_post(data)
         self.assertEqual([e["tries"] for e in dg.load(d, "pending.json", [])], [1])
 
