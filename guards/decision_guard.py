@@ -3302,6 +3302,21 @@ def off_revoke(d, items, data):
     add_pending(d, [{"line": ln, "path": p, "t": time.time(), "tries": 0} for ln, p in failed])
 
 
+def off_write(tool, ti, data):
+    """A Write/Edit while the guard is off. Whole lines of the doc before and after are compared, not the edit's own
+    text: an edit of one word can complete a saved decision's line. Lines it removes leave the note of checked lines
+    (note_tool_write), so writing them back later is new writing."""
+    path = ti.get("file_path") or ""
+    after = text_after(tool, ti)
+    if after is None or not path.lower().endswith(DOC_EXT):
+        return
+    held = {fkey(x) for x in (read_text(path) or "").splitlines()}  # reformatted lines are not new
+    off_revoke(session_dir(data["session_id"]), [(x.strip(), os.path.abspath(path)) for x in after.splitlines()
+                                                 if x.strip() and fkey(x) not in held], data)
+    if not in_temp(path):
+        note_tool_write(data["session_id"], path, [], after, data.get("tool_use_id") or "?")
+
+
 def bash_post(data, off=False):
     msg = record_check_after(data.get("cwd") or os.getcwd())
     out = _bash_post(data, off)
@@ -3629,13 +3644,11 @@ def main():
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                   "permissionDecision": "deny", "permissionDecisionReason": RECORD_DENY}}))
             return
-        where, lines = lines_for_tool(tool, data.get("tool_input") or {})
         if off:
-            if tool in ("Write", "Edit", "MultiEdit") and where and lines:
-                held = {fkey(x) for x in (read_text(where) or "").splitlines()}  # reformatted lines are not new
-                off_revoke(session_dir(data.get("session_id")),
-                           [(ln, os.path.abspath(where)) for ln in lines if fkey(ln) not in held], data)
+            if tool in ("Write", "Edit", "MultiEdit") and data.get("session_id"):
+                off_write(tool, ti, data)
             return
+        where, lines = lines_for_tool(tool, data.get("tool_input") or {})
         src = before = None
         if tool in ("Write", "Edit", "MultiEdit") and where:
             unjudged = (where, lines)  # if the judge is down, the next shell command re-checks these

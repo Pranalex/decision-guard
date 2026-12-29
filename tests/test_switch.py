@@ -180,6 +180,36 @@ class Switch(unittest.TestCase):
             f.write(text)
         self.assertEqual(live(), [])
 
+    def test_decision_completed_by_a_partial_edit_while_off_backs_nothing(self):
+        live = self.saved_then_removed()
+        with open(self.doc, "a") as f:
+            f.write("- We use SQLite for storage.\n")
+        self.chat(typed("off"))
+        self.assertIsNone(self.hook("PreToolUse", "Edit", {"file_path": self.doc, "old_string": "SQLite", "new_string": "Postgres"}))
+        with open(self.doc, "w") as f:
+            f.write("# Plan\n" + self.line + "\n")
+        self.assertEqual(live(), [])
+
+    def test_line_removed_by_edit_while_off_leaves_the_checked_note(self):
+        """Checked and written while on, removed by an Edit while off, written back by the shell: it is new again."""
+        flag_all, dg.find_rot = dg.find_rot, lambda *a, **kw: ([], 0.0)
+        live = self.saved_then_removed()
+        text = "# Plan\n" + self.line + "\n"
+        self.hook("PreToolUse", "Write", {"file_path": self.doc, "content": text}, "w1")
+        self.edits_doc(text)
+        dg.find_rot = flag_all
+        self.chat(typed("off"))
+        self.hook("PreToolUse", "Edit", {"file_path": self.doc, "old_string": self.line + "\n", "new_string": ""}, "w2")
+        self.edits_doc("# Plan\n")
+        self.assertIsNone(self.shell(self.line, "t1"))
+        self.assertEqual(live(), [])
+
+    def edits_doc(self, text):
+        with open(self.doc, "w") as f:
+            f.write(text)
+        t = time.time() - 60
+        os.utime(self.doc, (t, t))
+
     def test_decision_still_in_its_doc_keeps_counting_while_off(self):
         live = self.saved_then_removed()
         with open(self.doc, "a") as f:
