@@ -4,6 +4,7 @@
 
 - Fixed: the off command also counted when its text was pasted inside another slash command. Now the whole message must be the command itself.
 - Fixed: a saved decision that was deleted from its doc and written back while the guard was off counted as decided again. It now needs the user's OK again.
+- Known limits: a dropped decision that holds quotes can still count again if an Edit made while the guard is off mixes curly and straight quotes. And, as in earlier versions, a line that passed its check, was removed by an Edit that matched curly quotes with straight ones, and is written back by a shell command may not be checked a second time.
 - Corrected in the README: an agent that edits the chat file could fake the off command, as it could fake an answer.
 
 ## 0.4.0
