@@ -190,6 +190,30 @@ class Switch(unittest.TestCase):
             f.write("# Plan\n" + self.line + "\n")
         self.assertEqual(live(), [])
 
+    def test_edit_matched_with_other_quotes_while_off(self):
+        """Claude Code's Edit finds curly quotes on disk for straight ones in old_string."""
+        live = self.saved_then_removed()
+        for disk, old, new in (("- We use \u201cSQLite\u201d for storage.", '"SQLite"', "Postgres"),
+                               ("It\u2019s open.", "It's open.", self.line)):
+            with open(self.doc, "w") as f:
+                f.write("# Plan\n" + disk + "\n")
+            for edits in ({"old_string": old, "new_string": new},
+                          {"old_string": old, "new_string": new, "replace_all": True}):
+                self.assertIn(self.line, dg.text_after("Edit", {"file_path": self.doc, **edits}).splitlines())
+        self.chat(typed("off"))
+        self.hook("PreToolUse", "Edit", {"file_path": self.doc, "old_string": "It's open.", "new_string": self.line})
+        with open(self.doc, "w") as f:
+            f.write("# Plan\n" + self.line + "\n")
+        self.assertEqual(live(), [])
+
+    def test_edit_that_cannot_be_matched_still_checks_its_own_lines(self):
+        live = self.saved_then_removed()
+        self.chat(typed("off"))
+        self.hook("PreToolUse", "Edit", {"file_path": self.doc, "old_string": "not in the doc", "new_string": self.line})
+        with open(self.doc, "w") as f:
+            f.write("# Plan\n" + self.line + "\n")
+        self.assertEqual(live(), [])
+
     def test_line_removed_by_edit_while_off_leaves_the_checked_note(self):
         """Checked and written while on, removed by an Edit while off, written back by the shell: it is new again."""
         flag_all, dg.find_rot = dg.find_rot, lambda *a, **kw: ([], 0.0)

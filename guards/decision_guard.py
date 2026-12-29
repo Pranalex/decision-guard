@@ -3217,6 +3217,9 @@ def _line_hash(ln):
     return hashlib.sha1(fkey(ln).encode("utf-8", "ignore")).hexdigest()[:16]
 
 
+_QUOTES = {0x2018: "'", 0x2019: "'", 0x201c: '"', 0x201d: '"'}
+
+
 def text_after(tool, ti):
     """The doc's whole text once this Write/Edit/MultiEdit is done (None if it can't be told)."""
     if tool == "Write":
@@ -3227,6 +3230,15 @@ def text_after(tool, ti):
         return None
     for e in ti.get("edits") or [ti]:
         old, new = e.get("old_string", ""), e.get("new_string", "")
+        if old and old not in text:  # Claude Code's Edit also matches curly quotes with straight ones (same length)
+            plain, want, at = text.translate(_QUOTES), old.translate(_QUOTES), 0
+            parts, i = [], plain.find(want)
+            while i >= 0:
+                parts += [text[at:i], new]
+                at = i + len(want)
+                i = plain.find(want, at) if e.get("replace_all") else -1
+            text = "".join(parts) + text[at:]
+            continue
         text = text.replace(old, new) if e.get("replace_all") else text.replace(old, new, 1)
     return text
 
@@ -3311,8 +3323,10 @@ def off_write(tool, ti, data):
     if after is None or not path.lower().endswith(DOC_EXT):
         return
     held = {fkey(x) for x in (read_text(path) or "").splitlines()}  # reformatted lines are not new
-    off_revoke(session_dir(data["session_id"]), [(x.strip(), os.path.abspath(path)) for x in after.splitlines()
-                                                 if x.strip() and fkey(x) not in held], data)
+    # the edit's own lines too, in case the tool applied it in a way text_after did not foresee
+    own = [e.get("new_string") or "" for e in ti.get("edits") or [ti]]
+    new = dict.fromkeys(x.strip() for t in [after] + own for x in t.splitlines() if x.strip() and fkey(x) not in held)
+    off_revoke(session_dir(data["session_id"]), [(x, os.path.abspath(path)) for x in new], data)
     if not in_temp(path):
         note_tool_write(data["session_id"], path, [], after, data.get("tool_use_id") or "?")
 
