@@ -261,6 +261,49 @@ def conversation(transcript_path):
     return pack(turns, pairs=pairs)
 
 
+# The per-session switch: the user types `/decision-guard:decision-guard off` (or `on`). Claude Code saves a typed
+# command as a user entry whose text starts with these tags.
+_SWITCH_NAME = "decision-guard</command-name>"
+_SWITCH = re.compile(r"<command-name>/(?:decision-guard:)?decision-guard</command-name>")
+_SWITCH_ARGS = re.compile(r"<command-args>\s*(on|off)\s*</command-args>", re.I)
+
+
+def guard_off(transcript_path):
+    """The user switched the guard off in this session: the latest on/off they typed wins; on by default and when the
+    chat can't be read. Only a command the USER typed counts: not agent text, tool results, subagents, or a prompt
+    sent by another session, a timer or a background task (their entries name another origin). One left behind by a
+    rewind doesn't count (on_branch). Subagents' hooks get the main chat's transcript, so they follow it."""
+    off = False
+    try:
+        with open(transcript_path, "rb") as f:
+            raw = f.read()
+        if _SWITCH_NAME.encode() not in raw:  # nearly every chat: nothing to parse
+            return False
+        records = []
+        for line in raw.decode("utf-8", "ignore").split("\n"):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict):
+                records.append(e)
+        branch = on_branch(records)
+        for e in records:
+            msg, origin = e.get("message"), e.get("origin")
+            content = msg.get("content") if isinstance(msg, dict) and msg.get("role") == "user" else None
+            if e.get("type") != "user" or e.get("isMeta") or e.get("isSidechain") or not isinstance(content, str) \
+                    or not content.lstrip().startswith("<command-") or not _SWITCH.search(content) \
+                    or (origin and not (isinstance(origin, dict) and origin.get("kind") == "human")) \
+                    or (branch is not None and isinstance(e.get("uuid"), str) and e["uuid"] not in branch):
+                continue
+            m = _SWITCH_ARGS.search(content)
+            if m:
+                off = m.group(1).lower() == "off"
+    except Exception:  # can't tell: on
+        return False
+    return off
+
+
 PAIR_CHARS = 600  # the agent message just before a user message, shortened: what a bare "Yes." answered
 
 
@@ -3031,6 +3074,19 @@ def git_file(tid):
     return "git-" + hashlib.sha1(tid.encode()).hexdigest()[:16] + ".json"
 
 
+def forget_command(d, tid):
+    """A shell command that ended while the guard is off: no longer running, or lines written while it is off would
+    count as that command's once it is on again."""
+    with locked(d):
+        inflight = load(d, "inflight.json", {})
+        if inflight.pop(tid, None) is not None:
+            save_json(d, "inflight.json", inflight)
+    try:
+        os.remove(os.path.join(d, git_file(tid)))
+    except OSError:
+        pass
+
+
 def add_pending(d, entries):
     """Lines written to disk but not judged (judge down, too slow, too many): the next shell command
     in this session judges them, so they are not lost."""
@@ -3539,6 +3595,7 @@ def main():
     use_saved_log(data)
     if event == "UserPromptSubmit":
         return
+    off = guard_off(data.get("transcript_path") or "")  # nothing is judged; the record stays protected
     try:
         if tool == "Bash":
             if event == "PreToolUse":
@@ -3547,7 +3604,14 @@ def main():
                     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                           "permissionDecision": "deny", "permissionDecisionReason": RECORD_DENY}}))
                     return
-                bash_pre(data)
+                if not off:
+                    bash_pre(data)
+                return
+            if off:
+                forget_command(session_dir(data.get("session_id")), data.get("tool_use_id") or "?")
+                msg = record_check_after(data.get("cwd") or os.getcwd())
+                if msg:
+                    print(json.dumps({"decision": "block", "reason": msg}))
                 return
             out = bash_post(data)
             if os.environ.get("DECISION_GUARD_DEBUG"):  # tests: proof the after-step finished
@@ -3557,7 +3621,7 @@ def main():
                 print(json.dumps(out))
             return
         if tool == "Artifact":
-            out = artifact_pre(data)
+            out = None if off else artifact_pre(data)
             if out:
                 print(json.dumps(out))
             return
@@ -3566,6 +3630,8 @@ def main():
                 and is_record_path(ti.get("file_path") or ti.get("notebook_path") or ""):
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                   "permissionDecision": "deny", "permissionDecisionReason": RECORD_DENY}}))
+            return
+        if off:
             return
         where, lines = lines_for_tool(tool, data.get("tool_input") or {})
         src = before = None

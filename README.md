@@ -87,6 +87,21 @@ At the start of each session the plugin checks its setup. It warns you if the ke
 
 Updates are off by default for third-party plugins. Run `claude plugin update decision-guard@decision-guard`, or turn on auto-update in `/plugin`.
 
+### Turn it off for one session
+
+In Claude Code, type:
+
+| Off | On |
+|---|---|
+| `/decision-guard:decision-guard off` | `/decision-guard:decision-guard on` |
+
+- Only what you type counts. An agent can't switch it off.
+- While it's off, nothing is checked or sent to the model, in that session and its subagents. Other sessions keep the guard on.
+- Lines written while it's off are not checked later either.
+- It stays off if you resume that session. A new session starts with it on.
+- The record of your decisions stays protected.
+- Plugin install only.
+
 ### By hand
 
 ```bash
@@ -206,9 +221,12 @@ python3 -W ignore tests/test_cost.py
 python3 -W ignore tests/test_plugin.py
 python3 -W ignore tests/test_answers.py
 python3 -W ignore tests/test_record.py
+python3 -W ignore tests/test_switch.py
 ```
 
 `test_record.py` checks the record of your decisions: what is saved, that a saved decision counts only while its line is in its doc in this worktree, that a changed record is set aside, that the record can only let blocked lines through, and that agents can't edit it.
+
+`test_switch.py` checks the per-session off switch: that only a command the user typed counts, and what stays protected while it's off.
 
 `test_answers.py` checks that question-box answers reach the model in every wording Claude Code uses, that long answers are kept whole, and that a refused question box or another tool's output never counts as an answer.
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- New: turn the guard off for one session with `/decision-guard:decision-guard off`, and on again with `on`. Only a command the user types counts, so an agent can't switch it off. Other sessions are not affected. While it is off nothing is checked or paid for, and lines written then are not checked later. The record of the user's decisions stays protected.
+
 ## 0.3.6
 
 - Fixed: when the connection to the decision model dropped partway through a Write or Edit, the write was blocked with "write it in smaller pieces", whatever its size. The same drop on the first call let it through with a warning. Now both are an outage: lines already flagged are still reported, otherwise the write goes through with a warning and its lines are checked after a later shell command. The same goes for a service error, or a call of 15 seconds or more that uses up the time. A write that is really too big to check in time is still blocked.
