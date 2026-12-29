@@ -151,11 +151,11 @@ class Switch(unittest.TestCase):
         out = self.hook("PreToolUse", "Bash", {"command": f"echo x > {path}"})
         self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], dg.RECORD_DENY)
 
-    def saved_then_removed(self):
+    def saved_then_removed(self, line="- We use Postgres for storage."):
         """A decision saved for plan.md that the doc no longer holds. Returns what the record counts as live."""
         subprocess.run(["git", "init", "-q", self.repo], check=True)
         dg._WHERE.clear()
-        self.doc, self.line = os.path.join(self.repo, "plan.md"), "- We use Postgres for storage."
+        self.doc, self.line = os.path.join(self.repo, "plan.md"), line
         rdir = dg.record_dir(self.doc)
         self.assertTrue(dg.record_save(rdir, [dg.record_entry(self.line, self.doc, "s", .95)]))
         with open(self.doc, "w") as f:
@@ -199,12 +199,47 @@ class Switch(unittest.TestCase):
                 f.write("# Plan\n" + disk + "\n")
             for edits in ({"old_string": old, "new_string": new},
                           {"old_string": old, "new_string": new, "replace_all": True}):
-                self.assertIn(self.line, dg.text_after("Edit", {"file_path": self.doc, **edits}).splitlines())
+                self.assertIn(self.line, dg.text_after("Edit", {"file_path": self.doc, **edits}, quotes=True).splitlines())
         self.chat(typed("off"))
         self.hook("PreToolUse", "Edit", {"file_path": self.doc, "old_string": "It's open.", "new_string": self.line})
         with open(self.doc, "w") as f:
             f.write("# Plan\n" + self.line + "\n")
         self.assertEqual(live(), [])
+
+    def test_decision_with_curly_quotes_written_back_while_off_backs_nothing(self):
+        """Edit writes curly quotes when it matched curly ones, whatever new_string holds."""
+        live = self.saved_then_removed("- We don\u2019t use \u201cSQLite\u201d.")
+        with open(self.doc, "w") as f:
+            f.write("# Plan\nIt\u2019s open.\n")
+        self.chat(typed("off"))
+        self.hook("PreToolUse", "Edit", {"file_path": self.doc, "old_string": "It's open.",
+                                         "new_string": "- We don't use \"SQLite\"."})
+        with open(self.doc, "w") as f:
+            f.write("# Plan\n" + self.line + "\n")
+        self.assertEqual(live(), [])
+
+    def test_status_removed_by_a_quote_matched_edit_while_on_is_not_noted_as_checked(self):
+        """While on, lines are judged with the doc's status. The note must not claim another status was judged: the
+        shell check would then skip lines judged as a draft's."""
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        doc, flag_all = os.path.join(self.repo, "plan.md"), dg.find_rot
+        status = "Status: Agent proposal \u2018draft\u2019"
+        with open(doc, "w") as f:
+            f.write(status + "\n")
+        t = time.time() - 60
+        os.utime(doc, (t, t))
+        edit = {"file_path": doc, "old_string": "Status: Agent proposal 'draft'", "new_string": "We use Postgres."}
+        self.chat({"type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+                   "message": {"role": "assistant", "content": [
+                       {"type": "tool_use", "id": "w1", "name": "Edit", "input": edit}]}})
+        self.hook("PreToolUse", "Bash", {"command": "true"}, "t1")
+        dg.find_rot = lambda *a, **kw: ([], 0.0)
+        self.hook("PreToolUse", "Edit", edit, "w1")
+        dg.find_rot = flag_all
+        with open(doc, "w") as f:
+            f.write("We use Postgres.\n")
+        self.hook("PostToolUse", "Bash", {"command": "true"}, "t1")
+        self.assertEqual(self.judged, ["We use Postgres."])
 
     def test_edit_that_cannot_be_matched_still_checks_its_own_lines(self):
         live = self.saved_then_removed()

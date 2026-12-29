@@ -3220,8 +3220,16 @@ def _line_hash(ln):
 _QUOTES = {0x2018: "'", 0x2019: "'", 0x201c: '"', 0x201d: '"'}
 
 
-def text_after(tool, ti):
-    """The doc's whole text once this Write/Edit/MultiEdit is done (None if it can't be told)."""
+def curly(s):
+    """The line with curly quotes, as Claude Code's Edit writes it when it matched curly ones on disk."""
+    s = re.sub(r"(^|[\s(\[{\u2014\u2013])'", "\\1\u2018", s).replace("'", "\u2019")
+    return re.sub(r'(^|[\s(\[{\u2014\u2013])"', "\\1\u201c", s).replace('"', "\u201d")
+
+
+def text_after(tool, ti, quotes=False):
+    """The doc's whole text once this Write/Edit/MultiEdit is done (None if it can't be told). quotes: also match
+    curly quotes with straight ones, as Claude Code's Edit does. Not while the guard is on: the lines were judged
+    with the status lines_for_tool saw, and the note of checked lines must hold that same status."""
     if tool == "Write":
         return ti.get("content", "")
     path = ti.get("file_path", "")
@@ -3230,7 +3238,7 @@ def text_after(tool, ti):
         return None
     for e in ti.get("edits") or [ti]:
         old, new = e.get("old_string", ""), e.get("new_string", "")
-        if old and old not in text:  # Claude Code's Edit also matches curly quotes with straight ones (same length)
+        if quotes and old and old not in text:  # same length either way
             plain, want, at = text.translate(_QUOTES), old.translate(_QUOTES), 0
             parts, i = [], plain.find(want)
             while i >= 0:
@@ -3319,14 +3327,16 @@ def off_write(tool, ti, data):
     text: an edit of one word can complete a saved decision's line. Lines it removes leave the note of checked lines
     (note_tool_write), so writing them back later is new writing."""
     path = ti.get("file_path") or ""
-    after = text_after(tool, ti)
+    after = text_after(tool, ti, quotes=True)
     if after is None or not path.lower().endswith(DOC_EXT):
         return
     held = {fkey(x) for x in (read_text(path) or "").splitlines()}  # reformatted lines are not new
     # the edit's own lines too, in case the tool applied it in a way text_after did not foresee
     own = [e.get("new_string") or "" for e in ti.get("edits") or [ti]]
     new = dict.fromkeys(x.strip() for t in [after] + own for x in t.splitlines() if x.strip() and fkey(x) not in held)
-    off_revoke(session_dir(data["session_id"]), [(x, os.path.abspath(path)) for x in new], data)
+    if tool != "Write":
+        new.update(dict.fromkeys(curly(x) for x in list(new)))
+    off_revoke(session_dir(data["session_id"]), [(x, os.path.abspath(path)) for x in new if fkey(x) not in held], data)
     if not in_temp(path):
         note_tool_write(data["session_id"], path, [], after, data.get("tool_use_id") or "?")
 
