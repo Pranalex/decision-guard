@@ -95,11 +95,11 @@ In Claude Code, type:
 |---|---|
 | `/decision-guard:decision-guard off` | `/decision-guard:decision-guard on` |
 
-- Only what you type counts. An agent can't switch it off.
+- Only the command you type counts, not the same words from an agent, another session or a timer. The guard reads it from the chat file on your computer, like your answers, so an agent that edits that file could fake it.
 - While it's off, nothing is checked or sent to the model, in that session and its subagents. Other sessions keep the guard on.
 - Lines written while it's off are not checked later either.
 - It stays off if you resume that session. A new session starts with it on.
-- The record of your decisions stays protected.
+- The record of your decisions stays protected. A saved decision that was deleted and is written back while the guard is off needs your OK again.
 - Plugin install only.
 
 ### By hand

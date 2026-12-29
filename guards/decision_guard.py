@@ -264,8 +264,11 @@ def conversation(transcript_path):
 # The per-session switch: the user types `/decision-guard:decision-guard off` (or `on`). Claude Code saves a typed
 # command as a user entry whose text starts with these tags.
 _SWITCH_NAME = "decision-guard</command-name>"
-_SWITCH = re.compile(r"<command-name>/(?:decision-guard:)?decision-guard</command-name>")
-_SWITCH_ARGS = re.compile(r"<command-args>\s*(on|off)\s*</command-args>", re.I)
+# The whole entry must be this command: the same tags pasted as another command's arguments are not.
+_SWITCH = re.compile(r"\s*(?:<command-message>[^<]*</command-message>\s*)?"
+                     r"<command-name>/(?:decision-guard:)?decision-guard</command-name>\s*"
+                     r"(?:<command-message>[^<]*</command-message>\s*)?"
+                     r"<command-args>\s*(on|off)\s*</command-args>\s*", re.I)
 
 
 def guard_off(transcript_path):
@@ -292,11 +295,10 @@ def guard_off(transcript_path):
             msg, origin = e.get("message"), e.get("origin")
             content = msg.get("content") if isinstance(msg, dict) and msg.get("role") == "user" else None
             if e.get("type") != "user" or e.get("isMeta") or e.get("isSidechain") or not isinstance(content, str) \
-                    or not content.lstrip().startswith("<command-") or not _SWITCH.search(content) \
                     or (origin and not (isinstance(origin, dict) and origin.get("kind") == "human")) \
                     or (branch is not None and isinstance(e.get("uuid"), str) and e["uuid"] not in branch):
                 continue
-            m = _SWITCH_ARGS.search(content)
+            m = _SWITCH.fullmatch(content)
             if m:
                 off = m.group(1).lower() == "off"
     except Exception:  # can't tell: on
@@ -3074,19 +3076,6 @@ def git_file(tid):
     return "git-" + hashlib.sha1(tid.encode()).hexdigest()[:16] + ".json"
 
 
-def forget_command(d, tid):
-    """A shell command that ended while the guard is off: no longer running, or lines written while it is off would
-    count as that command's once it is on again."""
-    with locked(d):
-        inflight = load(d, "inflight.json", {})
-        if inflight.pop(tid, None) is not None:
-            save_json(d, "inflight.json", inflight)
-    try:
-        os.remove(os.path.join(d, git_file(tid)))
-    except OSError:
-        pass
-
-
 def add_pending(d, entries):
     """Lines written to disk but not judged (judge down, too slow, too many): the next shell command
     in this session judges them, so they are not lost."""
@@ -3306,9 +3295,16 @@ def _drop_tool_written(d, lines, src, ctx, transcript_path):
     return keep, len(lines) - len(keep)
 
 
-def bash_post(data):
+def off_revoke(d, items, data):
+    """Lines written unjudged while the guard is off: see record_revoke. A revoke that could not be written keeps its
+    line waiting, so its doc backs nothing until the line is checked once the guard is on again."""
+    failed = record_revoke(items, data.get("transcript_path", ""))
+    add_pending(d, [{"line": ln, "path": p, "t": time.time(), "tries": 0} for ln, p in failed])
+
+
+def bash_post(data, off=False):
     msg = record_check_after(data.get("cwd") or os.getcwd())
-    out = _bash_post(data)
+    out = _bash_post(data, off)
     if not msg:
         return out
     if out and out.get("decision") == "block":
@@ -3316,7 +3312,10 @@ def bash_post(data):
     return {"decision": "block", "reason": msg + (("\n\n" + out["systemMessage"]) if out and out.get("systemMessage") else "")}
 
 
-def _bash_post(data):
+def _bash_post(data, off=False):
+    """off: the user switched the guard off. Nothing is judged and nothing waiting is given up on; the changed docs
+    are still noted (so these lines are not judged once it is on again) and a saved decision written back into its
+    doc backs nothing, as for any line left on disk unchecked."""
     d = session_dir(data.get("session_id"))
     sess = (data.get("session_id") or "")[:8]
     cwd, cmd = data.get("cwd") or os.getcwd(), (data.get("tool_input") or {}).get("command", "")
@@ -3338,6 +3337,9 @@ def _bash_post(data):
     lines = [ln for ln in lines if kinds.get(ln) in ("own", "code")]
     if by_tool:
         log({"session": sess, "skipped_checked_by_write": by_tool})
+    if off and queued:
+        add_pending(d, queued)
+        queued = []
     now, retry, gave_up = time.time(), [], []
     follow_until = now + 1.5
     for e in queued:
@@ -3372,6 +3374,9 @@ def _bash_post(data):
                 if k not in had[p]:
                     out.append(p)
         return out
+    if off:
+        off_revoke(d, [(ln, p) for ln in lines for p in docs_of(ln, src.get(ln))], data)
+        return None
     # left in their docs unchecked: a saved decision they repeat there backs nothing from now on, in any session.
     # A revoke that could not be written keeps its line waiting (its doc backs nothing, the revoke is tried again)
     # and nothing in this call is backed by the record.
@@ -3604,16 +3609,9 @@ def main():
                     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                           "permissionDecision": "deny", "permissionDecisionReason": RECORD_DENY}}))
                     return
-                if not off:
-                    bash_pre(data)
+                bash_pre(data)
                 return
-            if off:
-                forget_command(session_dir(data.get("session_id")), data.get("tool_use_id") or "?")
-                msg = record_check_after(data.get("cwd") or os.getcwd())
-                if msg:
-                    print(json.dumps({"decision": "block", "reason": msg}))
-                return
-            out = bash_post(data)
+            out = bash_post(data, off)
             if os.environ.get("DECISION_GUARD_DEBUG"):  # tests: proof the after-step finished
                 log({"session": (data.get("session_id") or "")[:8], "post_done": True,
                      "secs": round(time.time() - HOOK_T0, 2), "blocked": bool(out and out.get("decision"))})
@@ -3631,9 +3629,13 @@ def main():
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                   "permissionDecision": "deny", "permissionDecisionReason": RECORD_DENY}}))
             return
-        if off:
-            return
         where, lines = lines_for_tool(tool, data.get("tool_input") or {})
+        if off:
+            if tool in ("Write", "Edit", "MultiEdit") and where and lines:
+                held = {fkey(x) for x in (read_text(where) or "").splitlines()}  # reformatted lines are not new
+                off_revoke(session_dir(data.get("session_id")),
+                           [(ln, os.path.abspath(where)) for ln in lines if fkey(ln) not in held], data)
+            return
         src = before = None
         if tool in ("Write", "Edit", "MultiEdit") and where:
             unjudged = (where, lines)  # if the judge is down, the next shell command re-checks these

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- Fixed: the off command also counted when its text was pasted inside another slash command. Now the whole message must be the command itself.
+- Fixed: a saved decision that was deleted from its doc and written back while the guard was off counted as decided again. It now needs the user's OK again.
+- Corrected in the README: an agent that edits the chat file could fake the off command, as it could fake an answer.
+
 ## 0.4.0
 
 - New: turn the guard off for one session with `/decision-guard:decision-guard off`, and on again with `on`. Only a command the user types counts, so an agent can't switch it off. Other sessions are not affected. While it is off nothing is checked or paid for, and lines written then are not checked later. The record of the user's decisions stays protected.
